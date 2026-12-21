@@ -6,7 +6,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.ledger import EntryRow, compute_cash
-from app.services.quotes_service import latest_closes
+from app.domain.quote_freshness import partition_symbols, usable_closes
+from app.services.quotes_service import quote_marks
 from app.storage.models import LedgerEntry, PolicyVersion, Position, Portfolio
 
 
@@ -40,7 +41,8 @@ async def run_stress(
         .scalars()
         .all()
     )
-    closes = await latest_closes(session, [p.symbol for p in positions])
+    marks = await quote_marks(session, [p.symbol for p in positions])
+    closes = usable_closes(marks)
     entries = (
         (await session.execute(select(LedgerEntry).where(LedgerEntry.portfolio_id == portfolio.id)))
         .scalars()
@@ -49,7 +51,7 @@ async def run_stress(
     cash = compute_cash(
         [EntryRow(e.trade_date, e.direction, e.symbol, e.quantity, e.price, e.fee, e.cash_delta) for e in entries]
     )
-    missing = [p.symbol for p in positions if p.symbol not in closes]
+    missing, stale = partition_symbols([p.symbol for p in positions], marks)
     market_value = sum((p.quantity * closes[p.symbol][1] for p in positions if p.symbol in closes), Decimal("0"))
     nav = cash + market_value
 
@@ -80,7 +82,8 @@ async def run_stress(
         "market_value": market_value,
         "nav": nav,
         "missing": missing,
+        "stale": stale,
         "tolerance_pct": tolerance * 100,
         "positions": len(positions),
     }
-    return base, results, missing
+    return base, results, missing + stale

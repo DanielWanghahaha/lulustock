@@ -23,7 +23,7 @@ from app.services.portfolio_service import (
     parse_import_csv,
     portfolio_snapshot,
 )
-from app.services.quotes_service import latest_closes, latest_trading_date, persist_snapshot, update_quotes
+from app.services.quotes_service import latest_trading_date, persist_snapshot, quote_marks, update_quotes
 from app.services.report_service import build_daily_brief
 from app.services.watchlist_service import (
     add_watch,
@@ -692,7 +692,7 @@ async def portfolio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     _user, portfolio = loaded
     async with Session() as session:
         positions, cash = await portfolio_snapshot(session, portfolio.id)
-        closes = await latest_closes(session, [p.symbol for p in positions])
+        marks = await quote_marks(session, [p.symbol for p in positions])
         names = await names_for(session, [p.symbol for p in positions])
     if not positions and cash == Decimal("0"):
         await update.message.reply_text(
@@ -703,20 +703,26 @@ async def portfolio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     lines = ["📊 **我的持仓**", ""]
     total_cost = Decimal("0")
     total_value = Decimal("0")
-    have_all_quotes = all(p.symbol in closes for p in positions)
+    have_all_quotes = all(marks.get(p.symbol) is not None and marks[p.symbol].usable for p in positions)
     for p in positions:
         total_cost += p.total_cost
         nm = names.get(p.symbol)
         title = f"`{p.symbol}` {nm}" if nm else f"`{p.symbol}`"
-        c = closes.get(p.symbol)
-        if c is not None:
-            d, close = c
+        mark = marks.get(p.symbol)
+        if mark is not None and mark.usable and mark.close is not None and mark.trade_date is not None:
+            close = mark.close
+            d = mark.trade_date
             value = p.quantity * close
             total_value += value
             pnl = (close - p.avg_cost) / p.avg_cost if p.avg_cost else Decimal("0")
             lines.append(
                 f"{title}  {p.quantity}股  成本{_fmt(p.avg_cost)} → 现价{_fmt(close)}（{d}）"
                 f"  市值 {_fmt(value)}  盈亏 {pnl * 100:+.2f}%"
+            )
+        elif mark is not None and mark.status == "stale" and mark.close is not None:
+            lines.append(
+                f"{title}  {p.quantity}股  成本{_fmt(p.avg_cost)} → 行情过期"
+                f"（最后收盘 {_fmt(mark.close)} / {mark.trade_date}，不作为现价）"
             )
         else:
             lines.append(f"{title}  {p.quantity}股  成本{_fmt(p.avg_cost)} → 行情缺失（按成本 {_fmt(p.total_cost)} 计）")
@@ -731,7 +737,7 @@ async def portfolio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         lines += [
             f"现金余额：¥{_fmt(cash)}",
             f"资产合计（成本口径）：¥{_fmt(total_cost + cash)}",
-            "⚠️ 部分持仓缺行情，发送 /update_quotes 更新后显示市值。",
+            "⚠️ 部分持仓行情缺失或已过期，旧收盘价不作为现价。发送 /update_quotes 更新后显示市值。",
         ]
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
@@ -909,7 +915,7 @@ async def update_quotes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"📡 **行情更新完成**\n"
         f"成功 {result['ok']} / 失败 {result['failed']}{unsupported_note}\n\n{latest_txt}\n\n"
         f"💾 今日快照：现金 {snap.cash:,.2f} + 市值 {snap.market_value:,.2f} = 净值 {snap.nav:,.2f}"
-        + ("" if snap.complete else "\n⚠️ 部分持仓缺行情，快照标记为不完整"),
+        + ("" if snap.complete else "\n⚠️ 部分持仓行情缺失或已过期，快照标记为不完整"),
         parse_mode="Markdown",
     )
 
@@ -1317,8 +1323,12 @@ def _stress_card(base: dict, results, missing: list[str]) -> str:
             f"📉 大盘 -{r.drop_pct:.0f}%：净值 ¥{_fmt(r.shocked_nav)}（亏损 ¥{_fmt(r.loss)} / {r.loss_pct:.2f}%）"
             f"，现金占比 {r.cash_weight_after:.1f}% {flag}"
         )
-    if missing:
-        lines.append(f"\n⚠️ 以下持仓缺行情未纳入情景重估：{'、'.join(missing)}")
+    stale = base.get("stale") or []
+    missing_only = base.get("missing") or [s for s in missing if s not in stale]
+    if missing_only:
+        lines.append(f"\n⚠️ 以下持仓缺行情未纳入情景重估：{'、'.join(missing_only)}")
+    if stale:
+        lines.append(f"\n⚠️ 以下持仓行情过期，旧收盘价未纳入情景重估：{'、'.join(stale)}")
     lines.append("\nℹ️ 假设所有持仓与大盘同幅下跌（β=1），未考虑个股分化与相关性变化。")
     return "\n".join(lines)
 
