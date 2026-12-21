@@ -1,12 +1,13 @@
 """主动筛选 v2：全市场快照初筛 + 东财 F10 富化 + 设计文档权重评分 + 一票否决。
 
-评分权重对齐设计文档 7.2 节（部分维度用可获取数据代理，已在卡片标注）。
+红利池在估值初筛后接入已实施现金分红：近 12 个月股息率、近 3 年分红连续性。
+治理分在缺少质押率/审计意见前不再给固定分，红利/价值得分按剩余权重归一到 100。
 分数仅代表研究优先级，低PE/高股息不等于买入信号。
 """
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -15,7 +16,13 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.providers.fundamentals import fetch_financial_summary
+from app.domain.dividends import (
+    DividendMetrics,
+    compute_dividend_metrics,
+    dividend_screen_reject_reason,
+)
+from app.providers.dividends import fetch_dividend_history
+from app.providers.fundamentals import fetch_financial_summary, fetch_last_prices
 from app.services.market_context import gather_price_context
 from app.storage.db import Session
 from app.storage.models import Security
@@ -102,16 +109,23 @@ async def refresh_market_snapshot(session: AsyncSession, force: bool = False) ->
     return total
 
 
+DIVIDEND_PRESCREEN_N = 50
+DIVIDEND_ENRICH_N = 20
+DIVIDEND_SOURCE_MIN_SUCCESS = 0.5
+
 SCREEN_CRITERIA: dict[str, dict[str, Any]] = {
     "dividend": {
         "label": "红利候选池",
         "where": [
             Security.pe > 0, Security.pe < 15,
-            Security.pb > 0, Security.pb < 1.5,
+            Security.pb > 0, Security.pb < 2.0,
             Security.mktcap_yi >= 300,
         ],
         "order": Security.pb.asc(),
-        "note": "初筛标准：0<PE<15、PB<1.5、总市值≥300亿，按 PB 升序取前 20",
+        "note": (
+            "初筛：0<PE<15、PB<2.0、总市值≥300亿；再要求近12个月已实施现金股息率≥3%、"
+            "近3年至少2年分红。支付率可计算且>100%或年报EPS≤0时剔除。北交所暂不纳入。"
+        ),
     },
     "value": {
         "label": "优质价值候选池",
@@ -145,7 +159,101 @@ class ScreenRow:
     roe: float | None = None
     debt_ratio: float | None = None
     ocf_per_share: float | None = None
+    dividend_yield_pct: float | None = None
+    dps_ttm: float | None = None
+    dividend_years_3y: int | None = None
+    payout_ratio_pct: float | None = None
     components: dict = field(default_factory=dict)
+
+
+def normalize_score(raw: float, raw_max: float) -> float:
+    if raw_max <= 0:
+        return 0.0
+    return round(max(0.0, raw) * 100.0 / raw_max, 1)
+
+
+def score_dividend_components(
+    *,
+    pb: float | None,
+    profit_yoy: float | None,
+    rev_yoy: float | None,
+    ocf: float | None,
+    metrics: DividendMetrics | None,
+    dividend_data_used: bool,
+) -> tuple[float, dict[str, int]]:
+    """红利评分，满分 100。治理未评分，不计入总分。"""
+    safe = 20.0 if (ocf is not None and ocf > 0) else 0.0
+    stable = 10.0 if (rev_yoy is not None and rev_yoy > 0) else 0.0
+    val = max(0.0, 10 * (1 - min(pb or 2.0, 2.0) / 2.0)) if pb else 0.0
+
+    if dividend_data_used and metrics is not None and metrics.fetch_ok:
+        yld = metrics.dividend_yield_pct or 0.0
+        yield_s = max(0.0, min(30.0, 30.0 * yld / 6.0))
+        years = metrics.years_paid_3y or 0
+        cont_s = 20.0 * min(years, 3) / 3.0
+        payout = metrics.payout_ratio_pct
+        if payout is None:
+            pay_s = 0.0
+        elif 20.0 <= payout <= 80.0:
+            pay_s = 10.0
+        elif 0.0 < payout < 20.0 or 80.0 < payout <= 100.0:
+            pay_s = 5.0
+        else:
+            pay_s = 0.0
+        raw = yield_s + cont_s + pay_s + safe + stable + val
+        components = {
+            "股息率": round(yield_s),
+            "分红连续性": round(cont_s),
+            "支付率": round(pay_s),
+            "财务安全(现金流)": round(safe),
+            "经营稳定": round(stable),
+            "估值": round(val),
+        }
+        return normalize_score(raw, 100.0), components
+
+    sus = 30.0 if (profit_yoy is not None and profit_yoy > 0) else (
+        15.0 if profit_yoy is not None and profit_yoy > -5 else 0.0
+    )
+    safe_fb = 25.0 if (ocf is not None and ocf > 0) else 0.0
+    stable_fb = 20.0 if (rev_yoy is not None and rev_yoy > 0) else 0.0
+    val_fb = max(0.0, 15 * (1 - min(pb or 2.0, 2.0) / 2.0)) if pb else 0.0
+    raw = sus + safe_fb + stable_fb + val_fb
+    components = {
+        "分红可持续(代理)": round(sus),
+        "财务安全(现金流)": round(safe_fb),
+        "经营稳定": round(stable_fb),
+        "估值": round(val_fb),
+    }
+    return normalize_score(raw, 90.0), components
+
+
+def score_value_components(
+    *,
+    pe: float | None,
+    roe: float | None,
+    profit_yoy: float | None,
+    rev_yoy: float | None,
+    ocf: float | None,
+) -> tuple[float, dict[str, int]]:
+    """价值评分，去掉固定治理分后按 90 分归一到 100。"""
+    moat = 25.0 * min(roe or 0, 20) / 20
+    cash = 25.0 if (ocf is not None and ocf > 0) else 0.0
+    val = max(0.0, 25 * (1 - min(pe or 20, 20) / 20)) if pe else 0.0
+    grow = 0.0
+    if rev_yoy is not None and rev_yoy > 5:
+        grow += 8.0
+    elif rev_yoy is not None and rev_yoy > 0:
+        grow += 4.0
+    if profit_yoy is not None and profit_yoy > 0:
+        grow += 7.0
+    raw = moat + cash + val + grow
+    components = {
+        "质量(ROE代理)": round(moat),
+        "现金流": round(cash),
+        "估值安全边际": round(val),
+        "增长": round(grow),
+    }
+    return normalize_score(raw, 90.0), components
 
 
 def _debt_safe(debt: float | None, symbol: str) -> float:
@@ -156,7 +264,13 @@ def _debt_safe(debt: float | None, symbol: str) -> float:
     return max(0.0, 15 * (1 - debt / threshold))
 
 
-async def _enrich_and_score(kind: str, picks: list[Security], note: str) -> tuple[str, list[ScreenRow], str]:
+async def _enrich_and_score(
+    kind: str,
+    picks: list[Security],
+    note: str,
+    dividend_metrics: dict[str, DividendMetrics] | None = None,
+    dividend_data_used: bool = False,
+) -> tuple[str, list[ScreenRow], str]:
     labels = {"dividend": "红利候选池", "value": "优质价值候选池", "cyclical": "行业周期候选池"}
     sem = asyncio.Semaphore(4)
 
@@ -180,35 +294,32 @@ async def _enrich_and_score(kind: str, picks: list[Security], note: str) -> tupl
         roe = fin.get("weighted_roe_pct")
         debt = fin.get("debt_ratio_pct")
         ocf = fin.get("ocf_per_share")
+        metrics = (dividend_metrics or {}).get(sec.symbol)
         row = ScreenRow(symbol=sec.symbol, name=sec.name, score=0.0, pe=pe, pb=pb,
                         profit_yoy=profit_yoy, revenue_yoy=rev_yoy, roe=roe,
                         debt_ratio=debt, ocf_per_share=ocf)
+        if metrics is not None and metrics.fetch_ok:
+            row.dividend_yield_pct = metrics.dividend_yield_pct
+            row.dps_ttm = metrics.dps_ttm
+            row.dividend_years_3y = metrics.years_paid_3y
+            row.payout_ratio_pct = metrics.payout_ratio_pct
         if profit_yoy is not None and profit_yoy < -50:
             row.veto = True
             row.veto_reason = f"净利同比 {profit_yoy:+.1f}%（一票否决）"
 
         if kind == "dividend":
-            sus = 30.0 if (profit_yoy is not None and profit_yoy > 0) else (15.0 if profit_yoy is not None and profit_yoy > -5 else 0.0)
-            safe = 25.0 if (ocf is not None and ocf > 0) else 0.0
-            stable = 20.0 if (rev_yoy is not None and rev_yoy > 0) else 0.0
-            val = max(0.0, 15 * (1 - min(pb or 2.0, 2.0) / 2.0)) if pb else 0.0
-            gov = 5.0
-            row.score = round(sus + safe + stable + val + gov, 1)
-            row.components = {"分红可持续(代理)": round(sus), "财务安全(现金流)": round(safe), "经营稳定": round(stable), "估值": round(val), "治理(未评分)": 5}
+            row.score, row.components = score_dividend_components(
+                pb=pb,
+                profit_yoy=profit_yoy,
+                rev_yoy=rev_yoy,
+                ocf=ocf,
+                metrics=metrics,
+                dividend_data_used=dividend_data_used,
+            )
         elif kind == "value":
-            moat = 25.0 * min(roe or 0, 20) / 20
-            cash = 25.0 if (ocf is not None and ocf > 0) else 0.0
-            val = max(0.0, 25 * (1 - min(pe or 20, 20) / 20)) if pe else 0.0
-            grow = 0.0
-            if rev_yoy is not None and rev_yoy > 5:
-                grow += 8.0
-            elif rev_yoy is not None and rev_yoy > 0:
-                grow += 4.0
-            if profit_yoy is not None and profit_yoy > 0:
-                grow += 7.0
-            gov = 5.0
-            row.score = round(moat + cash + val + grow + gov, 1)
-            row.components = {"质量(ROE代理)": round(moat), "现金流": round(cash), "估值安全边际": round(val), "增长": round(grow), "治理(未评分)": 5}
+            row.score, row.components = score_value_components(
+                pe=pe, roe=roe, profit_yoy=profit_yoy, rev_yoy=rev_yoy, ocf=ocf
+            )
         else:  # cyclical
             async with Session() as session:
                 ctx = await gather_price_context(session, sec.symbol, days=420)
@@ -231,12 +342,102 @@ async def _enrich_and_score(kind: str, picks: list[Security], note: str) -> tupl
     return labels[kind], rows, note
 
 
+async def load_dividend_metrics(
+    symbols: list[str], as_of: date | None = None
+) -> tuple[dict[str, DividendMetrics], int, int]:
+    """拉取分红记录与现价。返回 (metrics, fetch_ok_count, attempted)。"""
+    as_of = as_of or date.today()
+    attempted = len(symbols)
+    if not symbols:
+        return {}, 0, 0
+    try:
+        prices = await fetch_last_prices(symbols)
+    except Exception:  # noqa: BLE001
+        log.exception("dividend last prices failed")
+        prices = {}
+
+    sem = asyncio.Semaphore(4)
+
+    async def one(sym: str) -> tuple[str, DividendMetrics]:
+        async with sem:
+            try:
+                ok, rows = await fetch_dividend_history(sym)
+            except Exception:  # noqa: BLE001
+                ok, rows = False, []
+            price = prices.get(sym)
+            if ok and price is None:
+                metrics = compute_dividend_metrics(
+                    rows, None, as_of, fetch_ok=False, reason="现价获取失败，无法计算股息率"
+                )
+            else:
+                metrics = compute_dividend_metrics(
+                    rows, price, as_of, fetch_ok=ok, reason="" if ok else "分红记录获取失败"
+                )
+            return sym, metrics
+
+    pairs = await asyncio.gather(*(one(sym) for sym in symbols))
+    metrics_by_sym = dict(pairs)
+    ok_count = sum(1 for item in metrics_by_sym.values() if item.fetch_ok)
+    return metrics_by_sym, ok_count, attempted
+
+
+def select_dividend_candidates(
+    picks: list[Security], metrics_by_sym: dict[str, DividendMetrics]
+) -> tuple[list[Security], dict[str, int]]:
+    passed: list[tuple[Security, float]] = []
+    stats = {"passed": 0, "rejected": 0, "fetch_failed": 0}
+    for sec in picks:
+        metrics = metrics_by_sym.get(sec.symbol)
+        if metrics is None or not metrics.fetch_ok:
+            stats["fetch_failed"] += 1
+            continue
+        reason = dividend_screen_reject_reason(metrics)
+        if reason:
+            stats["rejected"] += 1
+            continue
+        stats["passed"] += 1
+        passed.append((sec, metrics.dividend_yield_pct or 0.0))
+    passed.sort(key=lambda item: item[1], reverse=True)
+    return [sec for sec, _yield in passed], stats
+
+
 async def screen_dividend(session: AsyncSession, enrich_n: int = 20) -> tuple[str, list[ScreenRow], str]:
     stmt = select(Security).where(*SCREEN_CRITERIA["dividend"]["where"]).order_by(
         SCREEN_CRITERIA["dividend"]["order"], Security.mktcap_yi.desc()
-    ).limit(enrich_n)
-    picks = (await session.execute(stmt)).scalars().all()
-    return await _enrich_and_score("dividend", picks, SCREEN_CRITERIA["dividend"]["note"])
+    ).limit(DIVIDEND_PRESCREEN_N)
+    picks = [
+        sec
+        for sec in (await session.execute(stmt)).scalars().all()
+        if not str(sec.symbol).endswith(".BJ")
+    ]
+    base_note = SCREEN_CRITERIA["dividend"]["note"]
+    if not picks:
+        return await _enrich_and_score("dividend", [], base_note)
+
+    metrics_by_sym, ok_count, attempted = await load_dividend_metrics([p.symbol for p in picks])
+    success_ratio = (ok_count / attempted) if attempted else 0.0
+    if success_ratio < DIVIDEND_SOURCE_MIN_SUCCESS:
+        fallback = picks[:enrich_n]
+        note = (
+            f"{base_note} 本次分红数据源可用率 {ok_count}/{attempted}，"
+            "低于一半，已降级为仅按估值与财务代理评分，结果未使用股息率和分红连续性。"
+        )
+        return await _enrich_and_score(
+            "dividend", fallback, note, metrics_by_sym, dividend_data_used=False
+        )
+
+    qualified, stats = select_dividend_candidates(picks, metrics_by_sym)
+    selected = qualified[: max(enrich_n, DIVIDEND_ENRICH_N)]
+    note = (
+        f"{base_note} 估值初筛 {len(picks)} 只，分红数据成功 {ok_count} 只，"
+        f"通过股息/连续性条件 {stats['passed']} 只"
+    )
+    if stats["fetch_failed"]:
+        note += f"，{stats['fetch_failed']} 只分红或现价获取失败未纳入"
+    note += "。"
+    return await _enrich_and_score(
+        "dividend", selected, note, metrics_by_sym, dividend_data_used=True
+    )
 
 
 async def screen_value(session: AsyncSession, enrich_n: int = 20) -> tuple[str, list[ScreenRow], str]:

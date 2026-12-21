@@ -1561,7 +1561,8 @@ async def _run_screening(update: Update, pool: str) -> None:
         return
     if update.callback_query:
         await update.callback_query.answer()
-    msg = await send_target.reply_text(f"⏳ 正在筛选 {_SCREEN_POOL_LABELS.get(pool, pool)}（约 20-40 秒）…")
+    wait_hint = "约 40-80 秒" if pool == "dividend" else "约 20-40 秒"
+    msg = await send_target.reply_text(f"⏳ 正在筛选 {_SCREEN_POOL_LABELS.get(pool, pool)}（{wait_hint}）…")
     from app.services.screening_service import run_screening, score_tier
 
     try:
@@ -1575,9 +1576,24 @@ async def _run_screening(update: Update, pool: str) -> None:
     lines = [f"🔎 **{label}**（评分权重对齐设计 7.2，待校准）\n", f"📋 {note}\n"]
     for i, r in enumerate(ok_rows[:10], 1):
         yoy = f"{r.profit_yoy:+.1f}%" if r.profit_yoy is not None else "—"
+        metric_line = (
+            f"    PE {r.pe if r.pe else '—'} / PB {r.pb if r.pb else '—'} / 净利同比 {yoy} / ROE {r.roe if r.roe else '—'}"
+        )
+        div_line = ""
+        if pool == "dividend" and (
+            r.dividend_yield_pct is not None
+            or r.dps_ttm is not None
+            or r.dividend_years_3y is not None
+            or r.payout_ratio_pct is not None
+        ):
+            yld = f"{r.dividend_yield_pct:.2f}%" if r.dividend_yield_pct is not None else "—"
+            dps = f"{r.dps_ttm:.3f}" if r.dps_ttm is not None else "—"
+            years = f"{r.dividend_years_3y}/3" if r.dividend_years_3y is not None else "—"
+            payout = f"{r.payout_ratio_pct:.1f}%" if r.payout_ratio_pct is not None else "—"
+            div_line = f"\n    股息率 {yld} / 近12月每股派息 {dps} / 近3年分红 {years} / 支付率 {payout}"
         lines.append(
             f"{i}. {score_tier(r.score)} {r.score}分  {r.name}（{r.symbol}）\n"
-            f"    PE {r.pe if r.pe else '—'} / PB {r.pb if r.pb else '—'} / 净利同比 {yoy} / ROE {r.roe if r.roe else '—'}\n"
+            f"{metric_line}{div_line}\n"
             f"    {r.components}"
         )
     if vetoed:
