@@ -3,6 +3,7 @@
 红利池在估值初筛后接入已实施现金分红：近 12 个月股息率、近 3 年分红连续性。
 治理分在缺少质押率/审计意见前不再给固定分，红利/价值得分按剩余权重归一到 100。
 中长期财务以最近年报为主，最新一期只作为净利恶化的附加否决。
+财务评分样本扩大到约 60 只，预排序不再只取最低 PE/PB；ST、*ST、退市名称与北交所代码不进入候选。
 分数仅代表研究优先级，低PE/高股息不等于买入信号。
 """
 import asyncio
@@ -24,6 +25,14 @@ from app.domain.dividends import (
     dividend_screen_reject_reason,
 )
 from app.domain.screening_financials import ScreeningFinancials, build_screening_financials
+from app.domain.screening_universe import (
+    DIVIDEND_FETCH_CAP,
+    FINANCIAL_ENRICH_N,
+    filter_screening_universe,
+    select_dividend_fetch_universe,
+    select_fallback_enrichment_candidates,
+    select_value_enrichment_candidates,
+)
 from app.providers.dividends import fetch_dividend_history
 from app.providers.fundamentals import fetch_financial_summary, fetch_last_prices
 from app.services.market_context import gather_price_context
@@ -112,8 +121,7 @@ async def refresh_market_snapshot(session: AsyncSession, force: bool = False) ->
     return total
 
 
-DIVIDEND_PRESCREEN_N = 50
-DIVIDEND_ENRICH_N = 20
+DIVIDEND_PRESCREEN_N = DIVIDEND_FETCH_CAP
 DIVIDEND_SOURCE_MIN_SUCCESS = 0.5
 
 SCREEN_CRITERIA: dict[str, dict[str, Any]] = {
@@ -124,10 +132,11 @@ SCREEN_CRITERIA: dict[str, dict[str, Any]] = {
             Security.pb > 0, Security.pb < 2.0,
             Security.mktcap_yi >= 300,
         ],
-        "order": Security.pb.asc(),
         "note": (
-            "初筛：0<PE<15、PB<2.0、总市值≥300亿；再要求近12个月已实施现金股息率≥3%、"
-            "近3年至少2年分红。支付率可计算且>100%或年报EPS≤0时剔除。北交所暂不纳入。"
+            "初筛：0<PE<15、PB<2.0、总市值≥300亿，排除 ST/*ST/退市与北交所；"
+            "估值合格样本优先全部补分红（超过 120 只时按 PB/PE/市值综合截断）。"
+            "再要求近12个月已实施现金股息率≥3%、近3年至少2年分红。"
+            "支付率可计算且>100%或年报EPS≤0时剔除。通过后最多 60 只进入财务评分。"
             "财务评分以最近年报为主，最新一期仅作恶化否决。"
         ),
     },
@@ -137,8 +146,11 @@ SCREEN_CRITERIA: dict[str, dict[str, Any]] = {
             Security.pe > 2, Security.pe < 20,
             Security.mktcap_yi >= 100,
         ],
-        "order": Security.pe.asc(),
-        "note": "初筛标准：2<PE<20、总市值≥100亿，按 PE 升序取前 20。财务评分以最近年报为主，最新一期仅作恶化否决。",
+        "note": (
+            "初筛：2<PE<20、总市值≥100亿，排除 ST/*ST/退市与北交所；"
+            "按低估值、大市值与综合预排序分层取约 60 只做财务评分。"
+            "财务评分以最近年报为主，最新一期仅作恶化否决。"
+        ),
     },
 }
 
@@ -410,15 +422,17 @@ def select_dividend_candidates(
     return [sec for sec, _yield in passed], stats
 
 
-async def screen_dividend(session: AsyncSession, enrich_n: int = 20) -> tuple[str, list[ScreenRow], str]:
-    stmt = select(Security).where(*SCREEN_CRITERIA["dividend"]["where"]).order_by(
-        SCREEN_CRITERIA["dividend"]["order"], Security.mktcap_yi.desc()
-    ).limit(DIVIDEND_PRESCREEN_N)
-    picks = [
-        sec
-        for sec in (await session.execute(stmt)).scalars().all()
-        if not str(sec.symbol).endswith(".BJ")
-    ]
+async def _load_pool_rows(session: AsyncSession, pool_key: str) -> list[Security]:
+    stmt = select(Security).where(*SCREEN_CRITERIA[pool_key]["where"])
+    rows = list((await session.execute(stmt)).scalars().all())
+    return list(filter_screening_universe(rows))
+
+
+async def screen_dividend(
+    session: AsyncSession, enrich_n: int = FINANCIAL_ENRICH_N
+) -> tuple[str, list[ScreenRow], str]:
+    eligible = await _load_pool_rows(session, "dividend")
+    picks = select_dividend_fetch_universe(eligible, DIVIDEND_PRESCREEN_N)
     base_note = SCREEN_CRITERIA["dividend"]["note"]
     if not picks:
         return await _enrich_and_score("dividend", [], base_note)
@@ -426,7 +440,7 @@ async def screen_dividend(session: AsyncSession, enrich_n: int = 20) -> tuple[st
     metrics_by_sym, ok_count, attempted = await load_dividend_metrics([p.symbol for p in picks])
     success_ratio = (ok_count / attempted) if attempted else 0.0
     if success_ratio < DIVIDEND_SOURCE_MIN_SUCCESS:
-        fallback = picks[:enrich_n]
+        fallback = select_fallback_enrichment_candidates(picks, enrich_n)
         note = (
             f"{base_note} 本次分红数据源可用率 {ok_count}/{attempted}，"
             "低于一半，已降级为仅按估值与财务代理评分，结果未使用股息率和分红连续性。"
@@ -436,10 +450,11 @@ async def screen_dividend(session: AsyncSession, enrich_n: int = 20) -> tuple[st
         )
 
     qualified, stats = select_dividend_candidates(picks, metrics_by_sym)
-    selected = qualified[: max(enrich_n, DIVIDEND_ENRICH_N)]
+    selected = qualified[:enrich_n]
     note = (
-        f"{base_note} 估值初筛 {len(picks)} 只，分红数据成功 {ok_count} 只，"
-        f"通过股息/连续性条件 {stats['passed']} 只"
+        f"{base_note} 估值合格 {len(eligible)} 只，补分红 {len(picks)} 只，"
+        f"分红数据成功 {ok_count} 只，通过股息/连续性条件 {stats['passed']} 只，"
+        f"财务评分 {len(selected)} 只"
     )
     if stats["fetch_failed"]:
         note += f"，{stats['fetch_failed']} 只分红或现价获取失败未纳入"
@@ -449,28 +464,39 @@ async def screen_dividend(session: AsyncSession, enrich_n: int = 20) -> tuple[st
     )
 
 
-async def screen_value(session: AsyncSession, enrich_n: int = 20) -> tuple[str, list[ScreenRow], str]:
-    stmt = select(Security).where(*SCREEN_CRITERIA["value"]["where"]).order_by(
-        SCREEN_CRITERIA["value"]["order"], Security.mktcap_yi.desc()
-    ).limit(enrich_n)
-    picks = (await session.execute(stmt)).scalars().all()
-    return await _enrich_and_score("value", picks, SCREEN_CRITERIA["value"]["note"])
+async def screen_value(
+    session: AsyncSession, enrich_n: int = FINANCIAL_ENRICH_N
+) -> tuple[str, list[ScreenRow], str]:
+    eligible = await _load_pool_rows(session, "value")
+    picks = select_value_enrichment_candidates(eligible, enrich_n)
+    note = (
+        f"{SCREEN_CRITERIA['value']['note']} 估值合格 {len(eligible)} 只，"
+        f"进入财务评分 {len(picks)} 只。"
+    )
+    return await _enrich_and_score("value", picks, note)
 
 
-async def screen_cyclical(session: AsyncSession, enrich_n: int = 20) -> tuple[str, list[ScreenRow], str]:
-    note = "预设周期代表池（行业分类数据源未接入，暂无法全市场自动扩池）。财务评分以最近年报为主，最新一期仅作恶化否决。"
+async def screen_cyclical(
+    session: AsyncSession, enrich_n: int = FINANCIAL_ENRICH_N
+) -> tuple[str, list[ScreenRow], str]:
+    note = (
+        "预设周期代表池（行业分类数据源未接入，暂无法全市场自动扩池）。"
+        "财务评分以最近年报为主，最新一期仅作恶化否决。排除 ST/*ST/退市与北交所。"
+    )
     from app.services.portfolio_service import normalize_symbol
 
     syms = [normalize_symbol(s) for s in PRESET_CYCLICAL]
-    picks = (
+    picks = filter_screening_universe(
         (await session.execute(select(Security).where(Security.symbol.in_([s for s in syms if s]))))
         .scalars()
         .all()
     )
-    return await _enrich_and_score("cyclical", picks, note)
+    return await _enrich_and_score("cyclical", picks[:enrich_n], note)
 
 
-async def run_screening(pool_key: str, limit: int = 20) -> tuple[str, list[ScreenRow], str]:
+async def run_screening(
+    pool_key: str, limit: int = FINANCIAL_ENRICH_N
+) -> tuple[str, list[ScreenRow], str]:
     async with Session() as session:
         await refresh_market_snapshot(session)
         await session.commit()
