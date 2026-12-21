@@ -2,6 +2,7 @@
 
 红利池在估值初筛后接入已实施现金分红：近 12 个月股息率、近 3 年分红连续性。
 治理分在缺少质押率/审计意见前不再给固定分，红利/价值得分按剩余权重归一到 100。
+中长期财务以最近年报为主，最新一期只作为净利恶化的附加否决。
 分数仅代表研究优先级，低PE/高股息不等于买入信号。
 """
 import asyncio
@@ -16,11 +17,13 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.debt_safety import debt_safety_score
 from app.domain.dividends import (
     DividendMetrics,
     compute_dividend_metrics,
     dividend_screen_reject_reason,
 )
+from app.domain.screening_financials import ScreeningFinancials, build_screening_financials
 from app.providers.dividends import fetch_dividend_history
 from app.providers.fundamentals import fetch_financial_summary, fetch_last_prices
 from app.services.market_context import gather_price_context
@@ -125,6 +128,7 @@ SCREEN_CRITERIA: dict[str, dict[str, Any]] = {
         "note": (
             "初筛：0<PE<15、PB<2.0、总市值≥300亿；再要求近12个月已实施现金股息率≥3%、"
             "近3年至少2年分红。支付率可计算且>100%或年报EPS≤0时剔除。北交所暂不纳入。"
+            "财务评分以最近年报为主，最新一期仅作恶化否决。"
         ),
     },
     "value": {
@@ -134,7 +138,7 @@ SCREEN_CRITERIA: dict[str, dict[str, Any]] = {
             Security.mktcap_yi >= 100,
         ],
         "order": Security.pe.asc(),
-        "note": "初筛标准：2<PE<20、总市值≥100亿，按 PE 升序取前 20",
+        "note": "初筛标准：2<PE<20、总市值≥100亿，按 PE 升序取前 20。财务评分以最近年报为主，最新一期仅作恶化否决。",
     },
 }
 
@@ -159,6 +163,10 @@ class ScreenRow:
     roe: float | None = None
     debt_ratio: float | None = None
     ocf_per_share: float | None = None
+    report_date: str | None = None
+    report_basis: str | None = None
+    latest_report_date: str | None = None
+    latest_profit_yoy: float | None = None
     dividend_yield_pct: float | None = None
     dps_ttm: float | None = None
     dividend_years_3y: int | None = None
@@ -257,11 +265,7 @@ def score_value_components(
 
 
 def _debt_safe(debt: float | None, symbol: str) -> float:
-    if debt is None:
-        return 0.0
-    bankish = symbol.startswith(("6013", "6019", "600016", "601166", "600036"))
-    threshold = 95.0 if (bankish or debt > 80) else 70.0
-    return max(0.0, 15 * (1 - debt / threshold))
+    return debt_safety_score(debt, symbol)
 
 
 async def _enrich_and_score(
@@ -274,14 +278,16 @@ async def _enrich_and_score(
     labels = {"dividend": "红利候选池", "value": "优质价值候选池", "cyclical": "行业周期候选池"}
     sem = asyncio.Semaphore(4)
 
-    async def enrich(sym: str) -> dict:
+    async def enrich(sym: str) -> ScreeningFinancials:
         async with sem:
             try:
-                async with Session() as session:
-                    fin = await fetch_financial_summary(sym, periods=1)
-                    return fin[0] if fin else {}
+                annuals, latest = await asyncio.gather(
+                    fetch_financial_summary(sym, periods=5, annual_only=True),
+                    fetch_financial_summary(sym, periods=1, annual_only=False),
+                )
+                return build_screening_financials(annuals, latest)
             except Exception:  # noqa: BLE001
-                return {}
+                return ScreeningFinancials.empty()
 
     fins = await asyncio.gather(*(enrich(p.symbol) for p in picks))
 
@@ -289,23 +295,26 @@ async def _enrich_and_score(
     for sec, fin in zip(picks, fins):
         pe = float(sec.pe) if sec.pe else None
         pb = float(sec.pb) if sec.pb else None
-        profit_yoy = fin.get("net_profit_yoy_pct")
-        rev_yoy = fin.get("revenue_yoy_pct")
-        roe = fin.get("weighted_roe_pct")
-        debt = fin.get("debt_ratio_pct")
-        ocf = fin.get("ocf_per_share")
+        profit_yoy = fin.profit_yoy
+        rev_yoy = fin.revenue_yoy
+        roe = fin.roe
+        debt = fin.debt_ratio
+        ocf = fin.ocf_per_share
         metrics = (dividend_metrics or {}).get(sec.symbol)
         row = ScreenRow(symbol=sec.symbol, name=sec.name, score=0.0, pe=pe, pb=pb,
                         profit_yoy=profit_yoy, revenue_yoy=rev_yoy, roe=roe,
-                        debt_ratio=debt, ocf_per_share=ocf)
+                        debt_ratio=debt, ocf_per_share=ocf,
+                        report_date=fin.report_date, report_basis=fin.report_basis,
+                        latest_report_date=fin.latest_report_date,
+                        latest_profit_yoy=fin.latest_profit_yoy)
         if metrics is not None and metrics.fetch_ok:
             row.dividend_yield_pct = metrics.dividend_yield_pct
             row.dps_ttm = metrics.dps_ttm
             row.dividend_years_3y = metrics.years_paid_3y
             row.payout_ratio_pct = metrics.payout_ratio_pct
-        if profit_yoy is not None and profit_yoy < -50:
+        if fin.veto:
             row.veto = True
-            row.veto_reason = f"净利同比 {profit_yoy:+.1f}%（一票否决）"
+            row.veto_reason = fin.veto_reason
 
         if kind == "dividend":
             row.score, row.components = score_dividend_components(
@@ -449,7 +458,7 @@ async def screen_value(session: AsyncSession, enrich_n: int = 20) -> tuple[str, 
 
 
 async def screen_cyclical(session: AsyncSession, enrich_n: int = 20) -> tuple[str, list[ScreenRow], str]:
-    note = "预设周期代表池（行业分类数据源未接入，暂无法全市场自动扩池）"
+    note = "预设周期代表池（行业分类数据源未接入，暂无法全市场自动扩池）。财务评分以最近年报为主，最新一期仅作恶化否决。"
     from app.services.portfolio_service import normalize_symbol
 
     syms = [normalize_symbol(s) for s in PRESET_CYCLICAL]
