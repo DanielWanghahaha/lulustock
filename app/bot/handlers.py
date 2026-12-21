@@ -1561,7 +1561,7 @@ async def _run_screening(update: Update, pool: str) -> None:
         return
     if update.callback_query:
         await update.callback_query.answer()
-    wait_hint = "约 40-90 秒" if pool == "dividend" else "约 25-50 秒"
+    wait_hint = "约 70-150 秒" if pool == "dividend" else "约 50-100 秒"
     msg = await send_target.reply_text(f"⏳ 正在筛选 {_SCREEN_POOL_LABELS.get(pool, pool)}（{wait_hint}）…")
     from app.services.screening_service import run_screening, score_tier
 
