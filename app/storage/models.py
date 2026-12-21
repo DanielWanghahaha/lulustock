@@ -292,7 +292,7 @@ class JobRun(Base):
 
 
 class PortfolioSnapshot(Base):
-    """每日组合净值快照：用于回撤与收益序列。"""
+    """每日组合净值快照：账户净值用于规模，单位净值用于回撤与收益。"""
 
     __tablename__ = "portfolio_snapshots"
 
@@ -302,6 +302,9 @@ class PortfolioSnapshot(Base):
     cash: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=0)
     market_value: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=0)
     nav: Mapped[Decimal] = mapped_column(Numeric(20, 6), default=0)
+    units: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
+    unit_nav: Mapped[Decimal | None] = mapped_column(Numeric(20, 10), nullable=True)
+    net_external_flow: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     complete: Mapped[bool] = mapped_column(Boolean, default=True)  # 是否所有持仓均有有效行情
     computed_at: Mapped[sa.DateTime] = mapped_column(DATETIME(fsp=6), server_default=TS6)
 

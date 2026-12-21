@@ -7,9 +7,11 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.ledger import EntryRow, compute_cash
 from app.domain.price_adjust import PriceBar, bars_from_rows
 from app.domain.quote_freshness import QuoteMark, classify_quote, usable_closes
 from app.providers.quotes import TencentProvider, fetch_closes_with_retry
+from app.services.performance_service import rebuild_unit_nav
 from app.storage.db import Session
 from app.storage.models import (
     DailyQuote,
@@ -246,5 +248,8 @@ async def persist_snapshot(session: AsyncSession, portfolio: Portfolio) -> Portf
     snap.market_value = market_value
     snap.nav = cash + market_value
     snap.complete = complete
+    # 与总账 created_at 使用同一数据库时钟，便于把现金流对齐到快照窗口
+    snap.computed_at = func.now()
     await session.flush()
+    await rebuild_unit_nav(session, portfolio.id)
     return snap

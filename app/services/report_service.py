@@ -4,6 +4,8 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.performance import max_drawdown, period_return
+from app.services.performance_service import compute_unit_nav_series, series_in_range
 from app.services.quotes_service import latest_trading_date, persist_snapshot
 from app.services.risk_engine import Finding, evaluate_portfolio
 from app.storage.models import Portfolio, Position, DailyQuote
@@ -37,8 +39,10 @@ async def build_daily_brief(session: AsyncSession, user_id: int, portfolio: Port
         )
         if summary.get("cash_weight") is not None:
             lines.append(f"现金占比：{summary['cash_weight'] * 100:.1f}%")
+        if summary.get("unit_nav") is not None:
+            lines.append(f"单位净值：{summary['unit_nav']:.4f}（已剔除入金/出金）")
         if summary.get("current_drawdown") is not None:
-            lines.append(f"当前回撤：{summary['current_drawdown'] * 100:.1f}%")
+            lines.append(f"当前回撤：{summary['current_drawdown'] * 100:.1f}%（按单位净值）")
     else:
         lines.append("组合表现：暂无可计算数据")
 
@@ -87,7 +91,6 @@ async def build_period_report(session: AsyncSession, user_id: int, portfolio_id:
 
     from app.storage.models import (
         LedgerEntry,
-        PortfolioSnapshot,
         Position,
         ResearchVersion,
         RiskEvent,
@@ -96,29 +99,18 @@ async def build_period_report(session: AsyncSession, user_id: int, portfolio_id:
     start, end, label = _period_range(kind)
     lines = [f"📊 **{'投资周报' if kind == 'weekly' else '投资月报'}**（{label}）\n"]
 
-    snaps = (
-        (
-            await session.execute(
-                _select(PortfolioSnapshot)
-                .where(
-                    PortfolioSnapshot.portfolio_id == portfolio_id,
-                    PortfolioSnapshot.trade_date >= start,
-                    PortfolioSnapshot.trade_date <= end,
-                    PortfolioSnapshot.complete.is_(True),
-                )
-                .order_by(PortfolioSnapshot.trade_date)
-            )
+    series = series_in_range(await compute_unit_nav_series(session, portfolio_id), start, end)
+    if len(series) >= 2:
+        first, last = series[0], series[-1]
+        ret = period_return(series)
+        dd = max_drawdown(series)
+        ret_pct = float(ret * 100) if ret is not None else 0.0
+        dd_pct = float(dd * 100) if dd is not None else 0.0
+        lines.append(
+            f"期间收益：{ret_pct:+.2f}%（时间加权，单位净值 {first.unit_nav:.4f} → {last.unit_nav:.4f}）"
         )
-        .scalars()
-        .all()
-    )
-    if len(snaps) >= 2:
-        first_nav, last_nav = snaps[0].nav, snaps[-1].nav
-        ret = (last_nav / first_nav - 1) * 100 if first_nav > 0 else 0
-        peak = max(s.nav for s in snaps)
-        max_dd = (peak - min(s.nav for s in snaps)) / peak * 100 if peak > 0 else 0
-        lines.append(f"期间收益：{ret:+.2f}%（净值 {first_nav:,.0f} → {last_nav:,.0f}）")
-        lines.append(f"期间最大回撤：{max_dd:.2f}%")
+        lines.append(f"账户净值：{first.nav:,.0f} → {last.nav:,.0f}（含入金/出金，不代表投资收益）")
+        lines.append(f"期间最大回撤：{dd_pct:.2f}%（按单位净值）")
     else:
         lines.append("期间完整快照不足 2 个，无法计算收益与回撤。")
 

@@ -6,13 +6,14 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.performance import current_drawdown
 from app.domain.price_adjust import convert_threshold
 from app.domain.quote_freshness import partition_symbols
+from app.services.performance_service import compute_unit_nav_series
 from app.services.quotes_service import load_price_bars_map, quote_marks
 from app.services.watchlist_service import alert_basis_date
 from app.storage.models import (
     PolicyVersion,
-    PortfolioSnapshot,
     Position,
     WatchlistItem,
 )
@@ -146,36 +147,21 @@ async def evaluate_portfolio(
                     f"流动储备不足：现金 {cash_weight * 100:.1f}% < 下限 {min_reserve * 100:.0f}%（暂停不满足现金约束的新增建议）",
                 )
             )
-        # 回撤 R05-R08
-        snaps = (
-            (
-                await session.execute(
-                    select(PortfolioSnapshot)
-                    .where(
-                        PortfolioSnapshot.portfolio_id == portfolio_id,
-                        PortfolioSnapshot.complete.is_(True),
-                    )
-                    .order_by(PortfolioSnapshot.trade_date)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        if snaps:
-            navs = [s.nav for s in snaps if s.nav > 0]
-            if navs:
-                peak = max(navs)
-                current = navs[-1]
-                dd = (peak - current) / peak if peak > 0 else ZERO
-                summary["current_drawdown"] = float(dd.quantize(Decimal("0.0001")))
-                if dd >= Decimal("0.20"):
-                    findings.append(Finding("red", "R08", f"当前回撤 {dd * 100:.1f}% ≥ 20%：紧急复核，不自动清仓"))
-                elif dd >= Decimal("0.15"):
-                    findings.append(Finding("red", "R07", f"当前回撤 {dd * 100:.1f}% ≥ 15%：暂停新增风险仓位建议"))
-                elif dd >= Decimal("0.10"):
-                    findings.append(Finding("yellow", "R06", f"当前回撤 {dd * 100:.1f}% ≥ 10%：触发专项诊断"))
-                elif dd >= Decimal("0.05"):
-                    findings.append(Finding("yellow", "R05", f"当前回撤 {dd * 100:.1f}% ≥ 5%：进入简报"))
+        # 回撤 R05-R08：按单位净值，剔除入金/出金对账户净值的影响
+        series = await compute_unit_nav_series(session, portfolio_id)
+        dd = current_drawdown(series)
+        if dd is not None:
+            summary["current_drawdown"] = float(dd)
+            if series:
+                summary["unit_nav"] = float(series[-1].unit_nav)
+            if dd >= Decimal("0.20"):
+                findings.append(Finding("red", "R08", f"当前回撤 {dd * 100:.1f}% ≥ 20%：紧急复核，不自动清仓"))
+            elif dd >= Decimal("0.15"):
+                findings.append(Finding("red", "R07", f"当前回撤 {dd * 100:.1f}% ≥ 15%：暂停新增风险仓位建议"))
+            elif dd >= Decimal("0.10"):
+                findings.append(Finding("yellow", "R06", f"当前回撤 {dd * 100:.1f}% ≥ 10%：触发专项诊断"))
+            elif dd >= Decimal("0.05"):
+                findings.append(Finding("yellow", "R05", f"当前回撤 {dd * 100:.1f}% ≥ 5%：进入简报"))
 
     # R11 观察池价格触发
     watch = (

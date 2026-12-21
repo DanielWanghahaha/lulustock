@@ -23,6 +23,8 @@ from app.services.portfolio_service import (
     parse_import_csv,
     portfolio_snapshot,
 )
+from app.domain.performance import cumulative_return, current_drawdown
+from app.services.performance_service import compute_unit_nav_series
 from app.services.quotes_service import latest_trading_date, persist_snapshot, quote_marks, update_quotes
 from app.services.report_service import build_daily_brief
 from app.services.watchlist_service import (
@@ -694,6 +696,7 @@ async def portfolio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         positions, cash = await portfolio_snapshot(session, portfolio.id)
         marks = await quote_marks(session, [p.symbol for p in positions])
         names = await names_for(session, [p.symbol for p in positions])
+        perf = await compute_unit_nav_series(session, portfolio.id)
     if not positions and cash == Decimal("0"):
         await update.message.reply_text(
             "📊 **我的持仓**\n\n暂无持仓记录。\n发送 /import 导入现有持仓，或 /trade 登记交易。",
@@ -739,6 +742,14 @@ async def portfolio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             f"资产合计（成本口径）：¥{_fmt(total_cost + cash)}",
             "⚠️ 部分持仓行情缺失或已过期，旧收盘价不作为现价。发送 /update_quotes 更新后显示市值。",
         ]
+    if perf:
+        cum = cumulative_return(perf)
+        dd = current_drawdown(perf)
+        lines.append(f"单位净值：{perf[-1].unit_nav:.4f}（已剔除入金/出金）")
+        if cum is not None:
+            lines.append(f"累计收益：{cum * 100:+.2f}%（时间加权）")
+        if dd is not None:
+            lines.append(f"当前回撤：{dd * 100:.1f}%（按单位净值）")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
