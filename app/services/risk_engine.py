@@ -6,8 +6,10 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.price_adjust import convert_threshold
 from app.domain.quote_freshness import partition_symbols
-from app.services.quotes_service import quote_marks
+from app.services.quotes_service import load_price_bars_map, quote_marks
+from app.services.watchlist_service import alert_basis_date
 from app.storage.models import (
     PolicyVersion,
     PortfolioSnapshot,
@@ -182,18 +184,29 @@ async def evaluate_portfolio(
         .all()
     )
     watch_marks = await quote_marks(session, [w.symbol for w in watch])
+    watch_bars = await load_price_bars_map(session, [w.symbol for w in watch])
     for w in watch:
         mark = watch_marks.get(w.symbol)
         if mark is None or not mark.usable or mark.trade_date is None or mark.close is None:
             continue
         c = (mark.trade_date, mark.close)
         d, close = c
-        if w.price_alert_high is not None and close >= w.price_alert_high:
+        bars = watch_bars.get(w.symbol) or []
+        set_date = alert_basis_date(w)
+        high = convert_threshold(w.price_alert_high, bars, set_date)
+        low = convert_threshold(w.price_alert_low, bars, set_date)
+        if high is not None and close >= high:
+            adj_note = ""
+            if w.price_alert_high is not None and high != w.price_alert_high:
+                adj_note = f"，原上限 {w.price_alert_high} 已按除权除息换算"
             findings.append(
-                Finding("yellow", "R11", f"观察价位触达：{_nm(w.symbol)} 收盘 {close} ≥ 上限 {w.price_alert_high}（{d}）→ 建议启动估值与基本面复核，不等于买入")
+                Finding("yellow", "R11", f"观察价位触达：{_nm(w.symbol)} 收盘 {close} ≥ 上限 {high}{adj_note}（{d}）→ 建议启动估值与基本面复核，不等于买入")
             )
-        if w.price_alert_low is not None and close <= w.price_alert_low:
+        if low is not None and close <= low:
+            adj_note = ""
+            if w.price_alert_low is not None and low != w.price_alert_low:
+                adj_note = f"，原下限 {w.price_alert_low} 已按除权除息换算"
             findings.append(
-                Finding("yellow", "R11", f"观察价位触达：{_nm(w.symbol)} 收盘 {close} ≤ 下限 {w.price_alert_low}（{d}）→ 建议启动估值与基本面复核，不等于买入")
+                Finding("yellow", "R11", f"观察价位触达：{_nm(w.symbol)} 收盘 {close} ≤ 下限 {low}{adj_note}（{d}）→ 建议启动估值与基本面复核，不等于买入")
             )
     return findings, summary

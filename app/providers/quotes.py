@@ -2,17 +2,19 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Protocol
 
 import httpx
 
-from app.services.portfolio_service import normalize_symbol
+from app.domain.price_adjust import qfq_factor
 
-_TENCENT_KLINE = "https://web.ifzq.gtimg.cn/appstock/app/kline/kline"
+_TENCENT_FQKLINE = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 _HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Referer": "https://gu.qq.com/",
 }
+TENCENT_BAR_COUNT = 640
 
 
 @dataclass
@@ -24,6 +26,8 @@ class Quote:
     fetched_at: datetime
     quality: str = "ok"
     source_url: str | None = None
+    adj_close: float | None = None
+    adj_factor: float | None = None
 
 
 class QuotesProvider(Protocol):
@@ -37,42 +41,113 @@ def _tencent_code(symbol: str) -> str | None:
     return None  # BJ 暂不支持
 
 
+def parse_kline_closes(rows: list) -> dict[date, float]:
+    """解析腾讯日 K：[日期, 开, 收, 高, 低, 量]。"""
+    closes: dict[date, float] = {}
+    for row in rows or []:
+        try:
+            d = date.fromisoformat(row[0])
+            close = float(row[2])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if close > 0:
+            closes[d] = close
+    return closes
+
+
+def extract_kline_rows(node: dict, adjust: str) -> list:
+    """复权请求优先取 qfqday/hfqday；从未除权的标的可能只返回 day。"""
+    if not isinstance(node, dict):
+        return []
+    if adjust:
+        keyed = node.get(f"{adjust}day")
+        if isinstance(keyed, list):
+            return keyed
+    rows = node.get("day")
+    return rows if isinstance(rows, list) else []
+
+
+def merge_raw_and_adjusted(
+    symbol: str,
+    raw_closes: dict[date, float],
+    adj_closes: dict[date, float],
+    *,
+    source: str,
+    fetched_at: datetime,
+    source_url: str | None,
+    begin: date,
+    end: date,
+) -> list[Quote]:
+    quotes: list[Quote] = []
+    for d in sorted(raw_closes):
+        if not (begin <= d <= end):
+            continue
+        close = raw_closes[d]
+        adj = adj_closes.get(d)
+        if adj is None and adj_closes:
+            # 有复权序列但缺当日：不用未复权价冒充。
+            adj_close = None
+            factor = None
+        elif adj is None:
+            adj_close = close
+            factor = 1.0
+        else:
+            adj_close = adj
+            factor_dec = qfq_factor(Decimal(str(close)), Decimal(str(adj)))
+            factor = float(factor_dec) if factor_dec is not None else None
+        quotes.append(
+            Quote(
+                symbol=symbol,
+                trade_date=d,
+                close=close,
+                source=source,
+                fetched_at=fetched_at,
+                source_url=source_url,
+                adj_close=adj_close,
+                adj_factor=factor,
+            )
+        )
+    return quotes
+
+
 class TencentProvider:
-    """腾讯公开日 K 接口（未复权收盘）。个人研究用途，生产建议替换为授权数据源。"""
+    """腾讯公开日 K：未复权收盘用于现价，前复权收盘用于历史分析。"""
 
     source = "tencent"
+
+    async def _fetch_node(self, client: httpx.AsyncClient, code: str, adjust: str) -> tuple[dict, str]:
+        param = f"{code},day,,,{TENCENT_BAR_COUNT},{adjust}"
+        url = f"{_TENCENT_FQKLINE}?param={param}"
+        resp = await client.get(url)
+        resp.raise_for_status()
+        payload = resp.json()
+        node = (payload.get("data") or {}).get(code) or {}
+        return node if isinstance(node, dict) else {}, url
 
     async def get_daily_closes(self, symbol: str, begin: date, end: date) -> list[Quote]:
         code = _tencent_code(symbol)
         if code is None:
             return []
-        count = 320
-        url = f"{_TENCENT_KLINE}?param={code},day,,,{count}"
         async with httpx.AsyncClient(timeout=10, headers=_HEADERS) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            payload = resp.json()
-        node = (payload.get("data") or {}).get(code) or {}
-        rows = node.get("day") or []
-        quotes: list[Quote] = []
+            raw_node, raw_url = await self._fetch_node(client, code, "")
+            adj_node, adj_url = await self._fetch_node(client, code, "qfq")
+        raw_closes = parse_kline_closes(extract_kline_rows(raw_node, ""))
+        adj_rows = extract_kline_rows(adj_node, "qfq")
+        adj_closes = parse_kline_closes(adj_rows)
+        # 从未除权时复权接口可能只给 day，且与未复权一致。
+        if not adj_closes:
+            adj_closes = dict(raw_closes)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
-        for row in rows:
-            try:
-                d = date.fromisoformat(row[0])
-                if begin <= d <= end:
-                    quotes.append(
-                        Quote(
-                            symbol=symbol,
-                            trade_date=d,
-                            close=float(row[2]),
-                            source=self.source,
-                            fetched_at=now,
-                            source_url=url,
-                        )
-                    )
-            except (ValueError, IndexError):
-                continue
-        return quotes
+        return merge_raw_and_adjusted(
+            symbol,
+            raw_closes,
+            adj_closes,
+            source=self.source,
+            fetched_at=now,
+            source_url=adj_url or raw_url,
+            begin=begin,
+            end=end,
+        )
 
 
 async def fetch_closes_with_retry(

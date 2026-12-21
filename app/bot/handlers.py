@@ -757,6 +757,9 @@ async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     async with Session() as session:
         items = await list_watchlist(session, user.id)
         wnames = await names_for(session, [it.symbol for it in items])
+        from app.services.watchlist_service import effective_alert_levels
+
+        effective = await effective_alert_levels(session, items)
     if not items:
         await update.message.reply_text(
             "⭐ **投资观察池**（空）\n\n"
@@ -770,10 +773,17 @@ async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     for it in items:
         nm = wnames.get(it.symbol)
         alerts = []
+        eff_high, eff_low = effective.get(it.id, (it.price_alert_high, it.price_alert_low))
         if it.price_alert_high is not None:
-            alerts.append(f"上限 {it.price_alert_high}")
+            label = f"上限 {it.price_alert_high}"
+            if eff_high is not None and eff_high != it.price_alert_high:
+                label += f"（除权后等效 {eff_high}）"
+            alerts.append(label)
         if it.price_alert_low is not None:
-            alerts.append(f"下限 {it.price_alert_low}")
+            label = f"下限 {it.price_alert_low}"
+            if eff_low is not None and eff_low != it.price_alert_low:
+                label += f"（除权后等效 {eff_low}）"
+            alerts.append(label)
         title = f"`{it.symbol}` {nm}" if nm else f"`{it.symbol}`"
         lines.append(f"{title}  {' / '.join(alerts) if alerts else '无价格触发'}")
     lines += ["", "添加：`添加 600036.SH 上限45 下限38`；移除：`移除 600036.SH`"]
