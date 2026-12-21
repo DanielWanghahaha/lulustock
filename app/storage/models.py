@@ -374,4 +374,7 @@ class Security(Base):
     symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
     name: Mapped[str] = mapped_column(String(32))
     market: Mapped[str] = mapped_column(String(8), default="")
+    pe: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    pb: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    mktcap_yi: Mapped[Decimal | None] = mapped_column(Numeric(16, 4), nullable=True)
     updated_at: Mapped[sa.DateTime] = mapped_column(DATETIME(fsp=6), server_default=TS6)

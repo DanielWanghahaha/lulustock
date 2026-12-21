@@ -1534,30 +1534,79 @@ async def _run_screening(update: Update, pool: str) -> None:
     from app.services.screening_service import run_screening, score_tier
 
     try:
-        label, rows = await run_screening(pool)
+        label, rows, note = await run_screening(pool)
     except Exception as exc:  # noqa: BLE001
         log.exception("screening failed")
         await msg.edit_text(f"❌ 筛选失败：{type(exc).__name__}: {exc}")
         return
-    lines = [f"🔎 **{label}**（评分待校准，仅研究优先级参考）\n"]
-    for i, r in enumerate(rows[:10], 1):
+    vetoed = [r for r in rows if r.veto]
+    ok_rows = [r for r in rows if not r.veto]
+    lines = [f"🔎 **{label}**（评分权重对齐设计 7.2，待校准）\n", f"📋 {note}\n"]
+    for i, r in enumerate(ok_rows[:10], 1):
         yoy = f"{r.profit_yoy:+.1f}%" if r.profit_yoy is not None else "—"
         lines.append(
             f"{i}. {score_tier(r.score)} {r.score}分  {r.name}（{r.symbol}）\n"
-            f"    PE {r.pe if r.pe else '—'} / PB {r.pb if r.pb else '—'} / 净利同比 {yoy}  {r.components}"
+            f"    PE {r.pe if r.pe else '—'} / PB {r.pb if r.pb else '—'} / 净利同比 {yoy} / ROE {r.roe if r.roe else '—'}\n"
+            f"    {r.components}"
         )
+    if vetoed:
+        lines.append(f"\n🚫 **一票否决 {len(vetoed)} 只**（重大盈利风险，不进入候选）：")
+        lines.append("   " + "、".join(f"{v.name}({v.symbol}) {v.veto_reason}" for v in vetoed[:5]))
     lines += [
         "",
         "≥85 优先研究 / 75-84 重点观察 / 60-74 储备 / <60 观察",
-        "⚠️ 低PE、高股息不能单独触发买入；重大财务风险一票否决。",
+        "⚠️ 低PE、高股息不能单独触发买入；分数仅代表研究优先级。",
     ]
-    top = rows[:3]
+    top = ok_rows[:3]
     buttons = [[InlineKeyboardButton(f"⭐ {r.name}", callback_data=f"wladd:{r.symbol}")] for r in top]
-    kb_rows = [buttons] if buttons else None
+    if ok_rows:
+        buttons.append([InlineKeyboardButton("⭐ 前5批量入观察池", callback_data=f"scr:top5:{pool}")])
     try:
-        await msg.edit_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None)
+        await msg.edit_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons))
     except Exception:  # noqa: BLE001
         await msg.edit_text("\n".join(lines))
+
+
+async def on_scr_top5_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """批量把某池前5（剔除否决）加入观察池。"""
+    query = update.callback_query
+    if query is None or not _authorized(update):
+        if query:
+            await query.answer("未授权", show_alert=True)
+        return
+    pool = query.data.split(":", 2)[2]  # type: ignore[union-attr]
+    loaded = await _load_user(update)
+    if loaded is None:
+        return
+    user, _pf = loaded
+    from app.services.screening_service import run_screening
+    from app.services.watchlist_service import add_watch
+
+    await query.answer("正在加入…")
+    async with Session() as session:
+        try:
+            _label, rows, _note = await run_screening(pool)
+        except Exception as exc:  # noqa: BLE001
+            await query.answer(f"筛选失败：{exc}", show_alert=True)
+            return
+        added, skipped = [], []
+        for r in [x for x in rows if not x.veto][:5]:
+            item, error = await add_watch(session, user.id, r.symbol, note=f"筛选入池 {r.score}分")
+            if error:
+                skipped.append(f"{r.name}")
+            else:
+                added.append(f"{r.name}({r.symbol})")
+        await session.commit()
+    summary = f"✅ 已入池 {len(added)} 只：" + "、".join(added) if added else "候选均已在观察池中"
+    if skipped:
+        summary += f"\n（跳过已存在：{'、'.join(skipped)}）"
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:  # noqa: BLE001
+        pass
+    send_target = update.callback_query.message
+    if send_target:
+        await send_target.reply_text(summary)
 
 
 async def on_scr_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
