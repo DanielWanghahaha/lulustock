@@ -65,6 +65,65 @@ async def fetch_valuation_snapshot(symbol: str) -> dict[str, Any] | None:
     }
 
 
+def _tencent_qt_code(symbol: str) -> str | None:
+    code = _emcode(symbol)
+    return code.lower() if code else None
+
+
+def parse_tencent_last_prices(text: str) -> dict[str, float]:
+    """解析腾讯批量快照，返回 {symbol: last_price}。symbol 形如 600036.SH。"""
+    out: dict[str, float] = {}
+    for chunk in text.split(";"):
+        line = chunk.strip()
+        if not line or "~" not in line:
+            continue
+        lowered = line.lower()
+        if "v_sh" in lowered:
+            market = "SH"
+        elif "v_sz" in lowered:
+            market = "SZ"
+        else:
+            continue
+        fields = line.split("~")
+        if len(fields) < 4:
+            continue
+        code = (fields[2] or "").strip()
+        if not (code.isdigit() and len(code) == 6):
+            continue
+        try:
+            price = float(fields[3])
+        except (TypeError, ValueError):
+            continue
+        if price > 0:
+            out[f"{code}.{market}"] = price
+    return out
+
+
+async def fetch_last_prices(symbols: list[str]) -> dict[str, float]:
+    """批量拉取腾讯现价，供股息率计算。失败的代码不会出现在结果里。"""
+    qt_codes = []
+    for symbol in symbols:
+        qt = _tencent_qt_code(symbol)
+        if qt:
+            qt_codes.append(qt)
+    if not qt_codes:
+        return {}
+    prices: dict[str, float] = {}
+    async with httpx.AsyncClient(timeout=12, headers=_HEADERS) as client:
+        for i in range(0, len(qt_codes), 40):
+            batch = qt_codes[i : i + 40]
+            text = ""
+            for _ in range(3):
+                resp = await client.get("https://qt.gtimg.cn/q=" + ",".join(batch))
+                resp.raise_for_status()
+                text = resp.content.decode("gbk", errors="replace")
+                if "~" in text:
+                    break
+                await asyncio.sleep(0.6)
+            prices.update(parse_tencent_last_prices(text))
+    return prices
+
+
 _SUMMARY_FIELDS = {
     "REPORT_DATE": "report_date",
     "TOTALOPERATEREVE": "revenue",
