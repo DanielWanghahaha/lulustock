@@ -1,4 +1,5 @@
-"""确定性风险引擎：R01/R04/R05-R08/R10/R11 及数据完整性判断。"""
+"""确定性风险引擎：R01-R12 及数据完整性判断。"""
+import logging
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -19,6 +20,7 @@ from app.storage.models import (
 )
 
 ZERO = Decimal("0")
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -38,7 +40,12 @@ async def _risk_limits(session: AsyncSession, user_id: int) -> dict:
         )
     ).scalar_one_or_none()
     if row is None:
-        return {"max_single_stock_weight": 0.08, "min_liquid_reserve_weight": 0.15}
+        return {
+            "max_single_stock_weight": 0.08,
+            "min_liquid_reserve_weight": 0.15,
+            "max_industry_weight": 0.25,
+            "max_cyclical_weight": 0.15,
+        }
     return (row.payload or {}).get("risk_limits", {})
 
 
@@ -120,7 +127,26 @@ async def evaluate_portfolio(
         "missing_symbols": missing,
         "unpriced_symbols": unpriced,
         "weights": {},
+        "industry_weights": {},
+        "cyclical_weight": None,
+        "unknown_industry_symbols": [],
     }
+
+    classifications = {}
+    if positions:
+        try:
+            from app.services.industry_classification import ensure_industries
+
+            classifications = await ensure_industries(session, [p.symbol for p in positions])
+        except Exception:  # noqa: BLE001
+            log.exception("industry classification failed")
+            classifications = {}
+        unknown_industry = [
+            p.symbol
+            for p in positions
+            if not (classifications.get(p.symbol) and classifications[p.symbol].industry)
+        ]
+        summary["unknown_industry_symbols"] = unknown_industry
 
     if nav > 0 and not unpriced:
         limits = await _risk_limits(session, user_id)
@@ -162,6 +188,39 @@ async def evaluate_portfolio(
                 findings.append(Finding("yellow", "R06", f"当前回撤 {dd * 100:.1f}% ≥ 10%：触发专项诊断"))
             elif dd >= Decimal("0.05"):
                 findings.append(Finding("yellow", "R05", f"当前回撤 {dd * 100:.1f}% ≥ 5%：进入简报"))
+
+        from app.domain.industry_exposure import (
+            compute_industry_exposure,
+            evaluate_industry_limits,
+        )
+
+        holdings = [
+            (p.symbol, p.quantity * closes[p.symbol][1])
+            for p in positions
+            if p.symbol in closes
+        ]
+        exposure = compute_industry_exposure(holdings, classifications, nav)
+        summary["industry_weights"] = {
+            name: float(weight.quantize(Decimal("0.0001")))
+            for name, weight in exposure.industry_weights.items()
+        }
+        summary["cyclical_weight"] = float(exposure.cyclical_weight.quantize(Decimal("0.0001")))
+        summary["unknown_industry_symbols"] = list(exposure.unknown_symbols)
+        summary["unknown_industry_weight"] = float(exposure.unknown_weight.quantize(Decimal("0.0001")))
+        for item in evaluate_industry_limits(exposure, limits, names=_names):
+            findings.append(Finding(item.level, item.code, item.message))
+    elif positions:
+        unknown_industry = summary.get("unknown_industry_symbols") or []
+        if unknown_industry:
+            findings.append(
+                Finding(
+                    "yellow",
+                    "R12",
+                    "行业分类缺失："
+                    + "、".join(_nm(s) for s in unknown_industry)
+                    + "。未知行业不计入任一行业桶；当前因行情不完整，暂不计算行业与周期仓权重",
+                )
+            )
 
     # R11 观察池价格触发
     watch = (

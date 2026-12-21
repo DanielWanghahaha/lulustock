@@ -43,6 +43,16 @@ async def build_daily_brief(session: AsyncSession, user_id: int, portfolio: Port
             lines.append(f"单位净值：{summary['unit_nav']:.4f}（已剔除入金/出金）")
         if summary.get("current_drawdown") is not None:
             lines.append(f"当前回撤：{summary['current_drawdown'] * 100:.1f}%（按单位净值）")
+        industry_weights = summary.get("industry_weights") or {}
+        if industry_weights:
+            ranked = sorted(industry_weights.items(), key=lambda kv: kv[1], reverse=True)
+            bits = "、".join(f"{name} {weight * 100:.1f}%" for name, weight in ranked[:5])
+            lines.append(f"行业分布：{bits}")
+        if summary.get("cyclical_weight") is not None:
+            lines.append(f"周期仓：{summary['cyclical_weight'] * 100:.1f}%")
+        unknown_industry = summary.get("unknown_industry_symbols") or []
+        if unknown_industry and not unpriced:
+            lines.append("行业未分类：" + "、".join(unknown_industry))
     else:
         lines.append("组合表现：暂无可计算数据")
 
