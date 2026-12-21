@@ -3,6 +3,18 @@ from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_TUSHARE_PLACEHOLDERS = frozenset(
+    {"", "可选", "changeme", "your_token", "placeholder", "none", "null", "todo"}
+)
+
+
+def is_real_tushare_token(token: str) -> bool:
+    """占位符或过短字符串视为未配置，Bot 必须能在无 Tushare 时运行。"""
+    value = (token or "").strip()
+    if value.lower() in _TUSHARE_PLACEHOLDERS or value in _TUSHARE_PLACEHOLDERS:
+        return False
+    return len(value) >= 16
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -22,6 +34,8 @@ class Settings(BaseSettings):
     database_url: str = ""
 
     tushare_token: str = ""
+    quote_fetch_concurrency: int = 6
+    quote_verify_cross_source: bool = True
 
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com"

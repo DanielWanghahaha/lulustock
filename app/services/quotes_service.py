@@ -1,4 +1,5 @@
 """行情更新与快照：更新日线、交易日历、组合净值快照。"""
+import asyncio
 import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -10,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.domain.ledger import EntryRow, compute_cash
 from app.domain.price_adjust import PriceBar, bars_from_rows
 from app.domain.quote_freshness import QuoteMark, classify_quote, usable_closes
-from app.providers.quotes import TencentProvider, fetch_closes_with_retry
+from app.providers.quotes import fetch_closes_with_retry, get_default_provider
 from app.services.performance_service import rebuild_unit_nav
 from app.storage.db import Session
 from app.storage.models import (
@@ -24,7 +25,7 @@ from app.storage.models import (
 )
 
 log = logging.getLogger(__name__)
-PROVIDER = TencentProvider()
+PROVIDER = get_default_provider()
 HISTORY_DAYS = 900  # 覆盖约 640 根日 K，保证复权因子能回写已存历史
 
 
@@ -56,18 +57,22 @@ async def upsert_daily_quotes(session: AsyncSession, quotes: list) -> set[date]:
             adj_factor=_dec(q.adj_factor),
             currency="CNY",
             source=q.source,
-            quality="ok",
+            quality=q.quality or "ok",
             source_url=q.source_url,
             fetched_at=q.fetched_at,
         )
-        stmt = stmt.on_duplicate_key_update(
-            close=stmt.inserted.close,
-            adj_close=stmt.inserted.adj_close,
-            adj_factor=stmt.inserted.adj_factor,
-            source_url=stmt.inserted.source_url,
-            fetched_at=stmt.inserted.fetched_at,
-            quality="ok",
-        )
+        updates = {
+            "close": stmt.inserted.close,
+            "source": stmt.inserted.source,
+            "source_url": stmt.inserted.source_url,
+            "fetched_at": stmt.inserted.fetched_at,
+            "quality": stmt.inserted.quality,
+        }
+        # 新浪/搜狐/Tushare 免费档没有前复权；回退写入时保留库里已有的复权价。
+        if q.adj_close is not None:
+            updates["adj_close"] = stmt.inserted.adj_close
+            updates["adj_factor"] = stmt.inserted.adj_factor
+        stmt = stmt.on_duplicate_key_update(**updates)
         await session.execute(stmt)
         trading_dates.add(q.trade_date)
     return trading_dates
@@ -80,18 +85,31 @@ async def update_quotes_for_symbols(session: AsyncSession, symbols: list[str]) -
     ok, failed, unsupported = 0, 0, 0
     latest_by_symbol: dict[str, tuple[date, Decimal]] = {}
     trading_dates: set[date] = set()
+    calendar_sources: dict[date, str] = {}
+    supported: list[str] = []
     for symbol in symbols:
-        code, _, suffix = symbol.partition(".")
+        _, _, suffix = symbol.partition(".")
         if suffix not in ("SH", "SZ"):
             unsupported += 1
             continue
+        supported.append(symbol)
+
+    async def _fetch(symbol: str) -> tuple[str, list, Exception | None]:
         try:
             quotes = await fetch_closes_with_retry(PROVIDER, symbol, begin, end)
+            return symbol, quotes, None
         except RuntimeError as exc:
-            log.warning("%s", exc)
+            return symbol, [], exc
+
+    fetched = await asyncio.gather(*(_fetch(symbol) for symbol in supported))
+    for symbol, quotes, error in fetched:
+        if error is not None:
+            log.warning("%s", error)
             failed += 1
             continue
         trading_dates |= await upsert_daily_quotes(session, quotes)
+        for q in quotes:
+            calendar_sources[q.trade_date] = q.source
         if quotes:
             last = max(quotes, key=lambda x: x.trade_date)
             latest_by_symbol[symbol] = (last.trade_date, Decimal(str(last.close)))
@@ -99,7 +117,9 @@ async def update_quotes_for_symbols(session: AsyncSession, symbols: list[str]) -
         else:
             failed += 1
     for d in trading_dates:
-        cal_stmt = mysql_insert(TradingCalendar).values(trade_date=d, source=PROVIDER.source)
+        cal_stmt = mysql_insert(TradingCalendar).values(
+            trade_date=d, source=calendar_sources.get(d, PROVIDER.source)
+        )
         cal_stmt = cal_stmt.on_duplicate_key_update(source=cal_stmt.inserted.source)
         await session.execute(cal_stmt)
     await session.flush()
