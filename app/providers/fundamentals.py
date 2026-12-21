@@ -138,15 +138,20 @@ _SUMMARY_FIELDS = {
 }
 
 
-async def fetch_financial_summary(symbol: str, periods: int = 6) -> list[dict[str, Any]]:
-    """F10 主要财务指标（按报告期倒序）。"""
+async def fetch_financial_summary(
+    symbol: str, periods: int = 6, *, annual_only: bool = False
+) -> list[dict[str, Any]]:
+    """F10 主要财务指标（按报告期倒序）。
+
+    type=0 为最近各期（含季报），type=1 为年报序列。
+    """
     code = _emcode(symbol)
     if code is None:
         return []
     async with httpx.AsyncClient(timeout=15, headers=_HEADERS) as client:
         resp = await client.get(
             "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew",
-            params={"type": "0", "code": code},
+            params={"type": "1" if annual_only else "0", "code": code},
         )
         resp.raise_for_status()
         rows = resp.json().get("data") or []

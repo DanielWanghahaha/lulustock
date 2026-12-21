@@ -1561,7 +1561,7 @@ async def _run_screening(update: Update, pool: str) -> None:
         return
     if update.callback_query:
         await update.callback_query.answer()
-    wait_hint = "约 40-80 秒" if pool == "dividend" else "约 20-40 秒"
+    wait_hint = "约 40-90 秒" if pool == "dividend" else "约 25-50 秒"
     msg = await send_target.reply_text(f"⏳ 正在筛选 {_SCREEN_POOL_LABELS.get(pool, pool)}（{wait_hint}）…")
     from app.services.screening_service import run_screening, score_tier
 
@@ -1576,8 +1576,15 @@ async def _run_screening(update: Update, pool: str) -> None:
     lines = [f"🔎 **{label}**（评分权重对齐设计 7.2，待校准）\n", f"📋 {note}\n"]
     for i, r in enumerate(ok_rows[:10], 1):
         yoy = f"{r.profit_yoy:+.1f}%" if r.profit_yoy is not None else "—"
+        if r.report_basis == "annual" and r.report_date:
+            basis = f"年报 {r.report_date}"
+        elif r.report_basis == "latest_fallback" and r.report_date:
+            basis = f"最近一期 {r.report_date}（缺年报）"
+        else:
+            basis = "财务口径未知"
         metric_line = (
-            f"    PE {r.pe if r.pe else '—'} / PB {r.pb if r.pb else '—'} / 净利同比 {yoy} / ROE {r.roe if r.roe else '—'}"
+            f"    PE {r.pe if r.pe else '—'} / PB {r.pb if r.pb else '—'} / "
+            f"净利同比 {yoy} / ROE {r.roe if r.roe else '—'} / {basis}"
         )
         div_line = ""
         if pool == "dividend" and (
