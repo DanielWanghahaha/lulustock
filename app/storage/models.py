@@ -216,7 +216,7 @@ class PendingAction(Base):
 
 
 class DailyQuote(Base):
-    """日线收盘价（未复权），按来源留存与质量标记。"""
+    """日线收盘价：close 为未复权成交价，adj_close 为前复权价。"""
 
     __tablename__ = "daily_quotes"
 
@@ -224,6 +224,8 @@ class DailyQuote(Base):
     symbol: Mapped[str] = mapped_column(String(16))
     trade_date: Mapped[sa.Date] = mapped_column(Date)
     close: Mapped[Decimal] = mapped_column(Numeric(20, 6))
+    adj_close: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
+    adj_factor: Mapped[Decimal | None] = mapped_column(Numeric(20, 10), nullable=True)
     currency: Mapped[str] = mapped_column(CHAR(3), default="CNY")
     source: Mapped[str] = mapped_column(String(32), default="eastmoney")
     quality: Mapped[str] = mapped_column(SAEnum("ok", "stale", "missing", "conflict", name="quote_quality"), default="ok")
@@ -253,6 +255,7 @@ class WatchlistItem(Base):
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     price_alert_high: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
     price_alert_low: Mapped[Decimal | None] = mapped_column(Numeric(20, 6), nullable=True)
+    alert_set_date: Mapped[sa.Date | None] = mapped_column(Date, nullable=True)
     added_at: Mapped[sa.DateTime] = mapped_column(DATETIME(fsp=6), server_default=TS6)
 
     __table_args__ = (sa.UniqueConstraint("user_id", "symbol", name="uq_watchlist_user_symbol"),)

@@ -1,11 +1,14 @@
 """观察池：添加/移除/列表。"""
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.price_adjust import convert_threshold
 from app.services.portfolio_service import normalize_symbol
-from app.storage.models import WatchlistItem
+from app.services.quotes_service import load_price_bars_map
+from app.storage.models import DailyQuote, WatchlistItem
 
 
 async def list_watchlist(session: AsyncSession, user_id: int) -> list[WatchlistItem]:
@@ -27,7 +30,22 @@ async def add_watch(session: AsyncSession, user_id: int, raw_symbol: str, note: 
     ).scalar_one_or_none()
     if existing is not None:
         return None, f"{symbol} 已在观察池中"
-    item = WatchlistItem(user_id=user_id, symbol=symbol, note=note, price_alert_high=high, price_alert_low=low)
+    latest = (
+        await session.execute(
+            select(DailyQuote.trade_date)
+            .where(DailyQuote.symbol == symbol)
+            .order_by(DailyQuote.trade_date.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    item = WatchlistItem(
+        user_id=user_id,
+        symbol=symbol,
+        note=note,
+        price_alert_high=high,
+        price_alert_low=low,
+        alert_set_date=latest or date.today(),
+    )
     session.add(item)
     await session.flush()
     return item, None
@@ -43,6 +61,30 @@ async def remove_watch(session: AsyncSession, user_id: int, raw_symbol: str) -> 
     if result.rowcount == 0:
         return False, f"{symbol} 不在观察池中"
     return True, None
+
+
+def alert_basis_date(item: WatchlistItem) -> date | None:
+    if item.alert_set_date is not None:
+        return item.alert_set_date
+    if item.added_at is not None:
+        return item.added_at.date()
+    return None
+
+
+async def effective_alert_levels(
+    session: AsyncSession, items: list[WatchlistItem]
+) -> dict[int, tuple[Decimal | None, Decimal | None]]:
+    """返回观察项在当前股本口径下的等效上下限。"""
+    bars_map = await load_price_bars_map(session, [it.symbol for it in items])
+    result: dict[int, tuple[Decimal | None, Decimal | None]] = {}
+    for it in items:
+        bars = bars_map.get(it.symbol) or []
+        set_date = alert_basis_date(it)
+        result[it.id] = (
+            convert_threshold(it.price_alert_high, bars, set_date),
+            convert_threshold(it.price_alert_low, bars, set_date),
+        )
+    return result
 
 
 def parse_alerts(text: str) -> tuple[Decimal | None, Decimal | None, str | None]:

@@ -100,7 +100,7 @@ async def run_research(session: AsyncSession, user_id: int, symbol: str, mode: s
     user_prompt = (
         f"{mode_note}\n\n"
         f"标的：{symbol}\n"
-        f"行情数据（来源：腾讯公开日K，未复权收盘，JSON）：\n"
+        f"行情数据（来源：腾讯公开日K；last_close 为未复权成交价，涨跌幅/均线/250日高低为前复权，JSON）：\n"
         f"{price}\n\n"
         f"{fin_note}"
         "请基于给定数据与你的公开知识（定性内容标注未核验）输出 JSON。"

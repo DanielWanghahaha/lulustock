@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domain.ledger import EntryRow, compute_cash
+from app.domain.price_adjust import PriceBar, bars_from_rows
 from app.domain.quote_freshness import QuoteMark, classify_quote, usable_closes
 from app.providers.quotes import TencentProvider, fetch_closes_with_retry
 from app.storage.db import Session
@@ -23,7 +23,7 @@ from app.storage.models import (
 
 log = logging.getLogger(__name__)
 PROVIDER = TencentProvider()
-HISTORY_DAYS = 60
+HISTORY_DAYS = 900  # 覆盖约 640 根日 K，保证复权因子能回写已存历史
 
 
 async def _all_symbols(session: AsyncSession) -> list[str]:
@@ -36,8 +36,43 @@ async def _all_symbols(session: AsyncSession) -> list[str]:
     return sorted(pos_syms | watch_syms)
 
 
+def _dec(value: float | None) -> Decimal | None:
+    if value is None:
+        return None
+    return Decimal(str(value))
+
+
+async def upsert_daily_quotes(session: AsyncSession, quotes: list) -> set[date]:
+    """写入未复权收盘，并同步前复权价。除权后必须回写历史 adj_close。"""
+    trading_dates: set[date] = set()
+    for q in quotes:
+        stmt = mysql_insert(DailyQuote).values(
+            symbol=q.symbol,
+            trade_date=q.trade_date,
+            close=Decimal(str(q.close)),
+            adj_close=_dec(q.adj_close),
+            adj_factor=_dec(q.adj_factor),
+            currency="CNY",
+            source=q.source,
+            quality="ok",
+            source_url=q.source_url,
+            fetched_at=q.fetched_at,
+        )
+        stmt = stmt.on_duplicate_key_update(
+            close=stmt.inserted.close,
+            adj_close=stmt.inserted.adj_close,
+            adj_factor=stmt.inserted.adj_factor,
+            source_url=stmt.inserted.source_url,
+            fetched_at=stmt.inserted.fetched_at,
+            quality="ok",
+        )
+        await session.execute(stmt)
+        trading_dates.add(q.trade_date)
+    return trading_dates
+
+
 async def update_quotes_for_symbols(session: AsyncSession, symbols: list[str]) -> dict:
-    """拉取近 60 天未复权日线并 upsert；返回汇总。"""
+    """拉取未复权+前复权日线并 upsert；返回汇总。"""
     end = date.today()
     begin = end - timedelta(days=HISTORY_DAYS)
     ok, failed, unsupported = 0, 0, 0
@@ -54,25 +89,7 @@ async def update_quotes_for_symbols(session: AsyncSession, symbols: list[str]) -
             log.warning("%s", exc)
             failed += 1
             continue
-        for q in quotes:
-            stmt = mysql_insert(DailyQuote).values(
-                symbol=q.symbol,
-                trade_date=q.trade_date,
-                close=Decimal(str(q.close)),
-                currency="CNY",
-                source=q.source,
-                quality="ok",
-                source_url=q.source_url,
-                fetched_at=q.fetched_at,
-            )
-            stmt = stmt.on_duplicate_key_update(
-                close=stmt.inserted.close,
-                source_url=stmt.inserted.source_url,
-                fetched_at=stmt.inserted.fetched_at,
-                quality="ok",
-            )
-            await session.execute(stmt)
-            trading_dates.add(q.trade_date)
+        trading_dates |= await upsert_daily_quotes(session, quotes)
         if quotes:
             last = max(quotes, key=lambda x: x.trade_date)
             latest_by_symbol[symbol] = (last.trade_date, Decimal(str(last.close)))
@@ -153,6 +170,38 @@ async def latest_trading_date(session: AsyncSession) -> date | None:
         await session.execute(select(TradingCalendar.trade_date).order_by(TradingCalendar.trade_date.desc()).limit(1))
     ).scalar_one_or_none()
     return row
+
+
+async def load_price_bars(session: AsyncSession, symbol: str, limit: int | None = None) -> list[PriceBar]:
+    stmt = (
+        select(DailyQuote.trade_date, DailyQuote.close, DailyQuote.adj_close)
+        .where(DailyQuote.symbol == symbol)
+        .order_by(DailyQuote.trade_date.desc())
+    )
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    rows = (await session.execute(stmt)).all()
+    bars = bars_from_rows((r[0], r[1], r[2]) for r in rows)
+    bars.reverse()
+    return bars
+
+
+async def load_price_bars_map(
+    session: AsyncSession, symbols: list[str]
+) -> dict[str, list[PriceBar]]:
+    result: dict[str, list[PriceBar]] = {s: [] for s in symbols}
+    if not symbols:
+        return result
+    rows = (
+        await session.execute(
+            select(DailyQuote.symbol, DailyQuote.trade_date, DailyQuote.close, DailyQuote.adj_close)
+            .where(DailyQuote.symbol.in_(symbols))
+            .order_by(DailyQuote.symbol, DailyQuote.trade_date)
+        )
+    ).all()
+    for symbol, trade_date, close, adj_close in rows:
+        result.setdefault(symbol, []).append(PriceBar(trade_date, close, adj_close))
+    return result
 
 
 async def persist_snapshot(session: AsyncSession, portfolio: Portfolio) -> PortfolioSnapshot:

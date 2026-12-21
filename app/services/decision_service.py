@@ -77,7 +77,7 @@ async def run_decision(session: AsyncSession, user_id: int, portfolio_id: int, s
 
     user_prompt = (
         f"标的：{symbol}\n"
-        f"行情数据：{price}\n"
+        f"行情数据（last_close 为未复权成交价，涨跌幅/均线/区间高低为前复权）：{price}\n"
         f"财务与估值：{fin if fin else '缺失（列入 missing_data）'}\n"
         f"用户当前持仓：{position_ctx}\n"
         f"组合风险提示：{[{'level': f.level, 'code': f.code, 'message': f.message[:80]} for f in findings] or '无'}\n"
