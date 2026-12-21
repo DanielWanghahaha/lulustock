@@ -275,7 +275,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/research 代码 — 个股研究\n"
         "/valuation 代码 — 三情景估值\n"
         "/today — 盘后简报\n"
-        "/stress [幅度] — 压力测试（如 /stress 25）\n"
+        "/stress [幅度] — 压力测试（统一下跌 + 行业冲击，如 /stress 25）\n"
         "/decision 代码 — 深度决策卡\n"
         "/opportunities — 主动筛选（红利/价值/周期）\n"
         "/industry 行业 — 行业周期雷达\n"
@@ -493,6 +493,24 @@ def _trade_preview_card(pv: TradePreview, name: str | None = None) -> str:
     return "\n".join(lines)
 
 
+async def _append_buy_risk_preview(card: str, pv: TradePreview, user: User, portfolio) -> str:
+    """买入预览附上当前风险提示；失败也不拦截后续确认。"""
+    if pv.direction != TradeDirection.buy:
+        return card
+    try:
+        from app.services.trade_preview_risk import build_buy_risk_section
+
+        async with Session() as session:
+            extra = await build_buy_risk_section(session, user.id, portfolio.id, pv)
+            await session.commit()
+        if extra:
+            return card + "\n\n" + extra
+    except Exception:  # noqa: BLE001
+        log.exception("buy preview risk summary failed")
+        return card + "\n\n⚠️ 当前风险提示暂时无法生成。确认后仍会登记，不会拦截。"
+    return card
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _deny(update)
@@ -504,7 +522,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     loaded = await _load_user(update)
     if loaded is None:
         return
-    user, _portfolio = loaded
+    user, portfolio = loaded
     if await _handle_watchlist_intent(update, txt, user):
         return
     if await _handle_research_intent(update, txt):
@@ -555,8 +573,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "note": DIR_LABELS[pv.direction],
     }
     pa = await _create_pending(user, update.effective_chat.id, PendingActionType.confirm_trade, payload)
+    card = await _append_buy_risk_preview(_trade_preview_card(pv, name=pv_name), pv, user, portfolio)
     await update.message.reply_text(
-        _trade_preview_card(pv, name=pv_name) + f"\n\n⏳ 30 分钟内确认有效（编号 {pa.token}）",
+        card + f"\n\n⏳ 30 分钟内确认有效（编号 {pa.token}）",
         parse_mode="Markdown",
         reply_markup=_confirm_keyboard(pa.token),
     )
@@ -1333,25 +1352,9 @@ async def on_set_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 def _stress_card(base: dict, results, missing: list[str]) -> str:
-    lines = [
-        "🧪 **压力测试**（情景假设，非预测、非保证）\n",
-        f"基准净值：¥{_fmt(base['nav'])}（现金 {_fmt(base['cash'])} + 持仓市值 {_fmt(base['market_value'])}，{base['positions']} 只持仓）",
-        f"回撤容忍线：{base['tolerance_pct']:.0f}%\n",
-    ]
-    for r in results:
-        flag = "🔴 已触线" if r.breach else "✅ 未触线"
-        lines.append(
-            f"📉 大盘 -{r.drop_pct:.0f}%：净值 ¥{_fmt(r.shocked_nav)}（亏损 ¥{_fmt(r.loss)} / {r.loss_pct:.2f}%）"
-            f"，现金占比 {r.cash_weight_after:.1f}% {flag}"
-        )
-    stale = base.get("stale") or []
-    missing_only = base.get("missing") or [s for s in missing if s not in stale]
-    if missing_only:
-        lines.append(f"\n⚠️ 以下持仓缺行情未纳入情景重估：{'、'.join(missing_only)}")
-    if stale:
-        lines.append(f"\n⚠️ 以下持仓行情过期，旧收盘价未纳入情景重估：{'、'.join(stale)}")
-    lines.append("\nℹ️ 假设所有持仓与大盘同幅下跌（β=1），未考虑个股分化与相关性变化。")
-    return "\n".join(lines)
+    from app.services.stress_service import format_stress_card
+
+    return format_stress_card(base, results, missing)
 
 
 async def stress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1378,6 +1381,7 @@ async def stress_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     async with Session() as session:
         base, results, missing = await run_stress(session, portfolio, _user.id, drops)
+        await session.commit()
     await msg.edit_text(_stress_card(base, results, missing), parse_mode="Markdown")
 
 

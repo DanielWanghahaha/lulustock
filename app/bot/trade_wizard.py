@@ -223,7 +223,7 @@ async def cash_amount_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 async def _finalize(update: Update, context: ContextTypes.DEFAULT_TYPE, tw: dict, fee: Decimal,
                     amount: Decimal | None = None, via_query=None) -> int:
-    from app.bot.handlers import _create_pending, _confirm_keyboard, _load_user
+    from app.bot.handlers import _append_buy_risk_preview, _create_pending, _confirm_keyboard, _load_user
     from app.bot.handlers import _trade_preview_card
 
     assert update.effective_chat is not None and update.effective_user is not None
@@ -257,11 +257,14 @@ async def _finalize(update: Update, context: ContextTypes.DEFAULT_TYPE, tw: dict
     loaded = await _load_user(update)
     if loaded is None:
         return ConversationHandler.END
-    user, _pf = loaded
+    user, portfolio = loaded
     from app.storage.models import PendingActionType
 
     pa = await _create_pending(user, update.effective_chat.id, PendingActionType.confirm_trade, payload)
-    card = _trade_preview_card(pv, name=tw.get("name")) + f"\n\n⏳ 30 分钟内确认有效（编号 {pa.token}）"
+    card = await _append_buy_risk_preview(
+        _trade_preview_card(pv, name=tw.get("name")), pv, user, portfolio
+    )
+    card = card + f"\n\n⏳ 30 分钟内确认有效（编号 {pa.token}）"
     kb = _confirm_keyboard(pa.token)
     if via_query is not None:
         await via_query.edit_message_text(card, parse_mode="Markdown", reply_markup=kb)
