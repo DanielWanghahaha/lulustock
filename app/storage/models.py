@@ -233,7 +233,7 @@ class DailyQuote(Base):
     fetched_at: Mapped[sa.DateTime] = mapped_column(DATETIME(fsp=6), server_default=TS6)
 
     __table_args__ = (
-        sa.UniqueConstraint("symbol", "trade_date", "source", name="uq_quote_symbol_date_source"),
+        sa.UniqueConstraint("symbol", "trade_date", name="uq_quote_symbol_date"),
         sa.Index("idx_quote_symbol_date", "symbol", "trade_date"),
     )
 

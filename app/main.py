@@ -83,10 +83,16 @@ def main() -> None:
         await application.bot.set_my_commands(BOT_COMMANDS, language_code="zh")
         await application.bot.set_my_commands(BOT_COMMANDS)
 
+    async def _post_shutdown(application) -> None:  # type: ignore[no-untyped-def]
+        from app.providers.http import aclose_http_client
+
+        await aclose_http_client()
+
     app = (
         Application.builder()
         .token(settings.telegram_bot_token)
         .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .build()
     )
     app.add_handler(CommandHandler("start", start))
