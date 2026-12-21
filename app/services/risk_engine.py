@@ -6,8 +6,9 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.quote_freshness import partition_symbols
+from app.services.quotes_service import quote_marks
 from app.storage.models import (
-    DailyQuote,
     PolicyVersion,
     PortfolioSnapshot,
     Position,
@@ -61,18 +62,12 @@ async def evaluate_portfolio(
         if symbol and _names.get(symbol):
             return f"{_names[symbol]}({symbol})"
         return symbol or "未知"
-    closes: dict[str, tuple[date, Decimal]] = {}
-    for p in positions:
-        row = (
-            await session.execute(
-                select(DailyQuote)
-                .where(DailyQuote.symbol == p.symbol)
-                .order_by(DailyQuote.trade_date.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if row is not None:
-            closes[p.symbol] = (row.trade_date, row.close)
+    marks = await quote_marks(session, [p.symbol for p in positions])
+    closes: dict[str, tuple[date, Decimal]] = {
+        symbol: (mark.trade_date, mark.close)
+        for symbol, mark in marks.items()
+        if mark.usable and mark.trade_date is not None and mark.close is not None
+    }
     # 现金
     from sqlalchemy import select as _s
 
@@ -88,13 +83,27 @@ async def evaluate_portfolio(
         [EntryRow(e.trade_date, e.direction, e.symbol, e.quantity, e.price, e.fee, e.cash_delta) for e in entries]
     )
 
-    stale = [p.symbol for p in positions if p.symbol not in closes]
-    if stale:
+    missing, stale = partition_symbols([p.symbol for p in positions], marks)
+    unpriced = missing + stale
+    if missing:
         findings.append(
             Finding(
                 "yellow",
                 "R10",
-                f"以下持仓缺少有效行情，精确市值与仓位不可用：{', '.join(_nm(s) for s in stale)}",
+                f"以下持仓缺少有效行情，精确市值与仓位不可用：{', '.join(_nm(s) for s in missing)}",
+            )
+        )
+    if stale:
+        stale_bits = []
+        for s in stale:
+            mark = marks[s]
+            stale_bits.append(f"{_nm(s)} 最后收盘 {mark.trade_date}")
+        findings.append(
+            Finding(
+                "yellow",
+                "R10",
+                "以下持仓行情已过期，旧收盘价不作为现价，精确市值与仓位不可用："
+                + "；".join(stale_bits),
             )
         )
 
@@ -105,10 +114,12 @@ async def evaluate_portfolio(
         "market_value": market_value,
         "nav": nav,
         "stale_symbols": stale,
+        "missing_symbols": missing,
+        "unpriced_symbols": unpriced,
         "weights": {},
     }
 
-    if nav > 0 and not stale:
+    if nav > 0 and not unpriced:
         limits = await _risk_limits(session, user_id)
         max_single = Decimal(str(limits.get("max_single_stock_weight", 0.08)))
         min_reserve = Decimal(str(limits.get("min_liquid_reserve_weight", 0.15)))
@@ -170,18 +181,12 @@ async def evaluate_portfolio(
         .scalars()
         .all()
     )
+    watch_marks = await quote_marks(session, [w.symbol for w in watch])
     for w in watch:
-        c = closes.get(w.symbol)
-        if c is None:
-            qrow = (
-                await session.execute(
-                    select(DailyQuote).where(DailyQuote.symbol == w.symbol).order_by(DailyQuote.trade_date.desc()).limit(1)
-                )
-            ).scalar_one_or_none()
-            if qrow is not None:
-                c = (qrow.trade_date, qrow.close)
-        if c is None:
+        mark = watch_marks.get(w.symbol)
+        if mark is None or not mark.usable or mark.trade_date is None or mark.close is None:
             continue
+        c = (mark.trade_date, mark.close)
         d, close = c
         if w.price_alert_high is not None and close >= w.price_alert_high:
             findings.append(

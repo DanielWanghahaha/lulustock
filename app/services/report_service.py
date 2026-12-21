@@ -29,9 +29,11 @@ async def build_daily_brief(session: AsyncSession, user_id: int, portfolio: Port
 
     lines.append(f"数据截止：{trade_day} 收盘")
     nav = summary["nav"]
+    unpriced = summary.get("unpriced_symbols") or summary.get("stale_symbols") or []
     if nav and nav > 0:
+        nav_note = "；未含过期或缺失行情的持仓" if unpriced else ""
         lines.append(
-            f"组合净值：¥{nav:,.2f}（现金 {summary['cash']:,.0f} + 持仓市值 {summary['market_value']:,.0f}）"
+            f"组合净值：¥{nav:,.2f}（现金 {summary['cash']:,.0f} + 持仓市值 {summary['market_value']:,.0f}{nav_note}）"
         )
         if summary.get("cash_weight") is not None:
             lines.append(f"现金占比：{summary['cash_weight'] * 100:.1f}%")
@@ -47,8 +49,12 @@ async def build_daily_brief(session: AsyncSession, user_id: int, portfolio: Port
     else:
         lines.append("\n结论：暂无需要立即决策的事项")
 
-    if summary["stale_symbols"]:
-        lines.append("\nℹ️ 行情缺失的持仓按成本口径计，不构成精确仓位。")
+    missing = summary.get("missing_symbols") or []
+    stale = summary.get("stale_symbols") or []
+    if missing:
+        lines.append("\nℹ️ 行情缺失的持仓未计入市值与仓位，发送 /update_quotes 更新后重算。")
+    if stale:
+        lines.append("\nℹ️ 行情过期的持仓未把旧收盘价当作现价，市值、仓位与回撤暂不按完整口径计算。")
     return "\n".join(lines)
 
 

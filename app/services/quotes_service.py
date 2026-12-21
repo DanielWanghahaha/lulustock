@@ -3,11 +3,12 @@ import logging
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.ledger import EntryRow, compute_cash
+from app.domain.quote_freshness import QuoteMark, classify_quote, usable_closes
 from app.providers.quotes import TencentProvider, fetch_closes_with_retry
 from app.storage.db import Session
 from app.storage.models import (
@@ -96,9 +97,20 @@ async def update_quotes(session: AsyncSession) -> dict:
     return await update_quotes_for_symbols(session, symbols)
 
 
-async def latest_closes(session: AsyncSession, symbols: list[str]) -> dict[str, tuple[date, Decimal]]:
-    """每个代码最近一条有效收盘。"""
-    result: dict[str, tuple[date, Decimal]] = {}
+async def market_watermarks(session: AsyncSession) -> tuple[date | None, datetime | None]:
+    """全库最近交易日与最近一次成功写入时间，用作现价新鲜度基准。"""
+    as_of = (await session.execute(select(func.max(DailyQuote.trade_date)))).scalar_one_or_none()
+    calendar_as_of = await latest_trading_date(session)
+    if calendar_as_of is not None and (as_of is None or calendar_as_of > as_of):
+        as_of = calendar_as_of
+    watermark = (await session.execute(select(func.max(DailyQuote.fetched_at)))).scalar_one_or_none()
+    return as_of, watermark
+
+
+async def quote_marks(session: AsyncSession, symbols: list[str]) -> dict[str, QuoteMark]:
+    """每个代码最近一条收盘及其是否可作为当前价。"""
+    as_of, watermark = await market_watermarks(session)
+    result: dict[str, QuoteMark] = {}
     for symbol in symbols:
         row = (
             await session.execute(
@@ -108,9 +120,32 @@ async def latest_closes(session: AsyncSession, symbols: list[str]) -> dict[str, 
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if row is not None:
-            result[symbol] = (row.trade_date, row.close)
+        if row is None:
+            result[symbol] = classify_quote(
+                symbol,
+                trade_date=None,
+                close=None,
+                fetched_at=None,
+                quality=None,
+                market_as_of=as_of,
+                watermark_fetched_at=watermark,
+            )
+        else:
+            result[symbol] = classify_quote(
+                symbol,
+                trade_date=row.trade_date,
+                close=row.close,
+                fetched_at=row.fetched_at,
+                quality=row.quality,
+                market_as_of=as_of,
+                watermark_fetched_at=watermark,
+            )
     return result
+
+
+async def latest_closes(session: AsyncSession, symbols: list[str]) -> dict[str, tuple[date, Decimal]]:
+    """每个代码可作为当前价的最近收盘；过期或缺失的代码不会出现在结果中。"""
+    return usable_closes(await quote_marks(session, symbols))
 
 
 async def latest_trading_date(session: AsyncSession) -> date | None:
@@ -121,7 +156,7 @@ async def latest_trading_date(session: AsyncSession) -> date | None:
 
 
 async def persist_snapshot(session: AsyncSession, portfolio: Portfolio) -> PortfolioSnapshot:
-    """计算并保存当日组合快照（市值口径 + 完整性标记）。"""
+    """计算并保存当日组合快照。过期或缺失行情的持仓不计入市值，快照标记为不完整。"""
     positions = (
         (await session.execute(select(Position).where(Position.portfolio_id == portfolio.id)))
         .scalars()
